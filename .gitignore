@@ -1,0 +1,5 @@
+potluck.db
+potluck.db-journal
+__pycache__/
+*.pyc
+.DS_Store
