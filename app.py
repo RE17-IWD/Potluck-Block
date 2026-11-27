@@ -22,6 +22,7 @@ import os
 import re
 import secrets
 import sys
+import unicodedata
 from socketserver import ThreadingMixIn
 from wsgiref.simple_server import WSGIServer, make_server
 
@@ -43,6 +44,7 @@ DIET_IMPLIES = {"vegan": ["vegetarian", "dairy-free"]}
 MAX_BODY = 32 * 1024
 
 STORE = make_store(BASE_DIR)
+DEMO_ID = None   # set by --seed when running locally
 
 
 # --------------------------------------------------------------------------
@@ -54,54 +56,76 @@ STOP_WORDS = {
     "home", "made", "famous", "classic", "fresh", "easy", "best", "mom", "moms",
     "grandma", "grandmas", "dad", "dads", "style", "big", "small", "tray",
     "bowl", "plate", "pan", "dish", "platter", "batch", "special", "favorite",
+    "bag", "box", "pack", "coca", "on", "in", "for", "w",
 }
 SYNONYMS = {
     "n": "and", "mac": "macaroni", "choc": "chocolate", "bbq": "barbecue",
-    "guac": "guacamole", "spag": "spaghetti", "spaghetti": "spaghetti",
+    "guac": "guacamole", "spag": "spaghetti",
     "veggie": "vegetable", "veggies": "vegetable", "veg": "vegetable",
-    "potato": "potato", "potatoes": "potato", "tomatoes": "tomato",
-    "cupcake": "cupcake", "soda": "soda", "pop": "soda", "lasagne": "lasagna",
+    "potatoes": "potato", "tomatoes": "tomato", "pop": "soda", "lasagne": "lasagna",
+    "coke": "cola", "chilli": "chili", "ceasar": "caesar", "iced": "ice",
+    "seven": "7", "three": "3", "two": "2", "doughnut": "donut",
 }
 
 
 def dish_tokens(name):
-    text = name.lower().replace("&", " and ").replace("'", "").replace("’", "")
-    words = re.findall(r"[a-z0-9]+", text)
+    # Strip accents (crème brûlée -> creme brulee) and keep letters in any alphabet.
+    text = unicodedata.normalize("NFKD", name.lower())
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    text = text.replace("&", " and ").replace("'", "").replace("’", "")
     out = []
-    for w in words:
+    for w in re.findall(r"[^\W_]+", text):
         w = SYNONYMS.get(w, w)
         if w in STOP_WORDS:
             continue
-        if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
-            w = w[:-1]                # cookies -> cookie, wings -> wing
-        if len(w) > 3 and w.endswith("ie"):
-            w = w[:-2] + "y"          # brownie(s) -> browny, so both forms match
+        if len(w) > 4 and w.endswith("ies"):
+            w = w[:-3] + "y"          # cookies -> cooky (only plurals, not 'brie')
+        elif len(w) > 3 and w.endswith("s") and not w.endswith(("ss", "us")):
+            w = w[:-1]                # wings -> wing
+        elif len(w) > 3 and w.endswith("ie"):
+            w = w[:-2] + "y"          # cookie -> cooky, so singular and plural match
+        w = SYNONYMS.get(w, w)        # again after stemming: doughnuts -> donut
         out.append(w)
     return out
+
+
+def _word_eq(x, y):
+    if x == y:
+        return True
+    # Typos in longer words: "caesar" / "ceasar"
+    return min(len(x), len(y)) >= 5 and difflib.SequenceMatcher(None, x, y).ratio() >= 0.86
 
 
 def dish_similarity(a, b):
     ta, tb = dish_tokens(a), dish_tokens(b)
     if not ta or not tb:
-        return difflib.SequenceMatcher(None, a.lower(), b.lower()).ratio()
-    sa, sb = set(ta), set(tb)
-    jaccard = len(sa & sb) / len(sa | sb)
-    seq = difflib.SequenceMatcher(None, " ".join(ta), " ".join(tb)).ratio()
-    score = max(jaccard, seq)
-    # "Baked mac & cheese" contains every word of "mac n cheese"
+        return 1.0 if a.lower().strip() == b.lower().strip() else 0.0   # no real words: exact only
+    if "".join(ta) == "".join(tb):
+        return 1.0                                    # "corn bread" == "cornbread"
+    sa, sb = list(dict.fromkeys(ta)), list(dict.fromkeys(tb))
     small, big = (sa, sb) if len(sa) <= len(sb) else (sb, sa)
-    if small <= big and len(small) >= 1 and len(big) - len(small) <= 2:
-        score = max(score, 0.8 if len(small) >= 2 else 0.72)
+    matched = sum(1 for x in small if any(_word_eq(x, y) for y in big))
+    score = matched / (len(sa) + len(sb) - matched)   # word overlap (Jaccard)
+    if matched == len(small) and len(big) - len(small) <= 2:
+        if len(small) >= 2:
+            score = max(score, 0.8)                   # "Baked mac & cheese" ~ "mac n cheese"
+        elif _word_eq(small[0], big[-1]) or (len(big) == 2 and len(small[0]) >= 4):
+            # one-word names only match the *main* word: "brownies" ~ "fudge brownies",
+            # but "salad" is not "potato salad"... unless the longer name is just 2 words.
+            score = max(score, 0.75)
     return score
 
 
-def find_similar(name, dishes, threshold=0.72):
+def find_similar(name, dishes, threshold=0.72, my_id=None):
     matches = []
+    if len(name.strip()) < 3:     # same rule as the live check while typing
+        return matches
     for d in dishes:
         s = dish_similarity(name, d["name"])
         if s >= threshold:
-            matches.append({"id": d["id"], "name": d["name"],
-                            "category": d["category"], "score": round(s, 2)})
+            matches.append({"id": d["id"], "name": d["name"], "category": d["category"],
+                            "score": round(s, 2),
+                            "mine": my_id is not None and d.get("attendee_id") == my_id})
     matches.sort(key=lambda m: -m["score"])
     return matches[:3]
 
@@ -137,56 +161,70 @@ def build_summary(potluck, attendees, needs_list, dishes):
     servings = sum((d["serves"] or 0) for d in food)
 
     # Group households by their exact combination of needs (anonymous).
+    # Drop needs that another need already implies: "vegan + vegetarian" is just "vegan".
     groups = {}
     for a in needs_list:
         if a["needs"]:
-            key = tuple(sorted(a["needs"]))
+            implied = {x for n in a["needs"] for x in DIET_IMPLIES.get(n, [])}
+            key = tuple(sorted(set(a["needs"]) - implied))
             g = groups.setdefault(key, {"needs": list(key), "households": 0, "people": 0})
             g["households"] += 1
             g["people"] += a["party_size"]
 
+    food_spots = sum(slots.get(c, 0) for c in FOOD_CATEGORIES)
+    thin_below = max(1, min(3, food_spots))
     coverage = []
     for key, g in groups.items():
         ok_food = [d for d in food if fits(d["diet"], key)]
         ok_mains = [d for d in ok_food if d["category"] == "main"]
         if not ok_mains:
             status = "gap"
-        elif len(ok_food) < 3:
+        elif len(ok_food) < thin_below:
             status = "thin"
         else:
             status = "good"
         coverage.append({**g, "dishes": len(ok_food), "mains": len(ok_mains),
                          "status": status})
     order = {"gap": 0, "thin": 1, "good": 2}
-    coverage.sort(key=lambda c: (order[c["status"]], -c["people"]))
+    coverage.sort(key=lambda c: (order[c["status"]], -len(expand_diet(c["needs"])), -c["people"]))
 
     # What should the next person bring?
     open_cats = [s for s in slot_info if s["needed"] - s["filled"] > 0]
     open_cats.sort(key=lambda s: (s["filled"] / max(s["needed"], 1), CATEGORIES.index(s["category"])))
     open_names = {s["category"] for s in open_cats}
     suggestions = []
-    for c in coverage:
-        if c["status"] == "good":
-            continue
-        want = "main" if c["status"] == "gap" else None
-        cat = want if want in open_names else next(
+    # Strictest diets first: one "gluten-free + vegan main" also helps vegan and vegetarian guests.
+    for c in sorted((c for c in coverage if c["status"] != "good"),
+                    key=lambda c: (order[c["status"]], -len(expand_diet(c["needs"])))):
+        mains_full = c["status"] == "gap" and "main" not in open_names
+        cat = "main" if (c["status"] == "gap" and not mains_full) else next(
             (s["category"] for s in open_cats if s["category"] in FOOD_CATEGORIES), None)
-        if cat:
-            label = " + ".join(c["needs"])
-            why = (f"{c['households']} household{'s' if c['households'] != 1 else ''} "
-                   f"({label}) {'have' if c['households'] != 1 else 'has'} "
-                   f"{'no main yet' if c['status'] == 'gap' else 'only ' + str(c['dishes']) + ' dish' + ('es' if c['dishes'] != 1 else '') + ' to eat'}")
-            suggestions.append({"category": cat, "diet": c["needs"],
-                                "text": f"A {label} {CATEGORY_LABELS[cat]}", "why": why})
+        if not cat:
+            continue
+        if any(x["category"] == cat and x["diet"] and set(c["needs"]) <= expand_diet(x["diet"])
+               for x in suggestions):
+            continue    # an earlier suggestion already covers this group
+        label = " + ".join(c["needs"])
+        if c["status"] == "gap" and mains_full:
+            why = f"Mains are full, and someone who eats {label} has no main. A {label} {CATEGORY_LABELS[cat]} would help."
+        elif c["status"] == "gap":
+            why = f"Someone coming eats {label} and has no main yet"
+        else:
+            why = f"Someone coming eats {label} and has only {c['dishes']} dish{'es' if c['dishes'] != 1 else ''} so far"
+        suggestions.append({"category": cat, "diet": c["needs"],
+                            "text": f"A {label} {CATEGORY_LABELS[cat]}", "why": why})
     for s in open_cats:
         if len(suggestions) >= 3:
             break
         if any(x["category"] == s["category"] and not x["diet"] for x in suggestions):
             continue
         left = s["needed"] - s["filled"]
+        noun = CATEGORY_LABELS[s["category"]]
         suggestions.append({"category": s["category"], "diet": [],
-                            "text": f"A {CATEGORY_LABELS[s['category']]}",
-                            "why": f"{left} {s['category']} spot{'s' if left != 1 else ''} still open"})
+                            "text": "Plates, cups, ice or chairs" if s["category"] == "supplies" else f"A {noun}",
+                            "why": f"{left} {s['category'] if s['category'] != 'supplies' else 'supplies'} spot{'s' if left != 1 else ''} still open"})
+    host_hints = [f"Add a main spot: mains are full, but someone who eats {' + '.join(c['needs'])} has no main."
+                  for c in coverage if c["status"] == "gap" and "main" not in open_names]
 
     return {
         "slots": slot_info,
@@ -195,6 +233,7 @@ def build_summary(potluck, attendees, needs_list, dishes):
         "servings": servings,
         "coverage": coverage,
         "suggestions": suggestions[:3],
+        "host_hints": host_hints[:2],
         "open_spots": sum(max(s["needed"] - s["filled"], 0) for s in slot_info),
     }
 
@@ -214,6 +253,11 @@ def clean_str(value, field, max_len, required=False):
         value = ""
     if not isinstance(value, str):
         raise HTTPError(400, "bad_request", f"{field} must be text")
+    # Normalize look-alike characters and drop invisible/control characters
+    # (zero-width spaces, right-to-left overrides...) that enable impersonation.
+    value = unicodedata.normalize("NFKC", value)
+    value = "".join(ch for ch in value if unicodedata.category(ch) not in ("Cf", "Cc", "Co", "Cs")
+                    or ch in "\n\t")
     value = " ".join(value.split())[:max_len]
     if required and not value:
         raise HTTPError(400, "bad_request", f"{field} is required")
@@ -223,9 +267,11 @@ def clean_str(value, field, max_len, required=False):
 def clean_int(value, field, lo, hi, default=None):
     if value in (None, ""):
         return default
+    if isinstance(value, bool):
+        raise HTTPError(400, "bad_request", f"{field} must be a number")
     try:
         n = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise HTTPError(400, "bad_request", f"{field} must be a number")
     return max(lo, min(hi, n))
 
@@ -236,16 +282,54 @@ def clean_diets(value):
     return [d for d in DIETS if d in value]
 
 
-def clean_slots(value):
+def clean_slots(value, base=None):
+    """Five courses, each 0..30. Courses missing from `value` keep their `base` count."""
     if not isinstance(value, dict):
-        return dict(DEFAULT_SLOTS)
-    return {c: clean_int(value.get(c), c, 0, 30, 0) for c in CATEGORIES}
+        return dict(base or DEFAULT_SLOTS)
+    base = base or {}
+    return {c: clean_int(value.get(c), c, 0, 30, base.get(c, 0)) if c in value else base.get(c, 0)
+            for c in CATEGORIES}
+
+
+DATE_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$")
+TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+def clean_date(value):
+    v = clean_str(value, "Date", 10)
+    if v and not DATE_RE.match(v):
+        raise HTTPError(400, "bad_request", "Date should look like 2026-12-13.")
+    return v
+
+
+def clean_time(value):
+    v = clean_str(value, "Time", 5)
+    if v and not TIME_RE.match(v):
+        raise HTTPError(400, "bad_request", "Time should look like 17:30.")
+    return v
+
+
+# Catch obvious contradictions like "nut-free" + "contains walnuts".
+CONFLICTS = {
+    "nut-free": r"\b(nuts?|peanuts?|walnuts?|almonds?|pecans?|cashews?|pistachios?|hazelnuts?|macadamia)\b",
+    "dairy-free": r"\b(dairy|milk|cheese|butter|cream|yogh?urt|ghee)\b",
+    "gluten-free": r"\b(gluten|wheat|flour|barley|rye|bread|pasta)\b",
+    "vegan": r"\b(egg|eggs|milk|cheese|butter|cream|honey|meat|chicken|beef|pork|fish|shrimp|dairy|ghee)\b",
+}
+
+
+def check_conflicts(diet, contains):
+    for tag, pattern in CONFLICTS.items():
+        m = re.search(pattern, contains or "", re.I)
+        if tag in diet and m:
+            raise HTTPError(400, "conflict",
+                            f"You tagged it {tag}, but it contains {m.group(0)}. Please fix one of them.")
 
 
 def clean_attendee(body):
     return {
         "name": clean_str(body.get("name"), "Name", 40, required=True),
-        "unit": clean_str(body.get("unit"), "Unit / house", 30),
+        "unit": clean_str(body.get("unit"), "Apartment or house number", 30),
         "party_size": clean_int(body.get("party_size"), "Household size", 1, 20, 1),
         "needs": clean_diets(body.get("needs")),
         "token": secrets.token_urlsafe(18),
@@ -262,6 +346,12 @@ def check(result, forbidden_msg="You can't do that."):
         raise HTTPError(404, "not_found", NOT_FOUND_MSG)
     if err == "forbidden":
         raise HTTPError(403, "forbidden", forbidden_msg)
+    if err == "guest_limit":
+        raise HTTPError(409, "guest_limit", "This potluck's guest list is full.")
+    if err == "dish_limit":
+        raise HTTPError(409, "dish_limit", "You can sign up for up to 3 dishes. Thanks for being generous!")
+    if err == "bad_category":
+        raise HTTPError(400, "bad_request", "Pick a course for your dish.")
     return result
 
 
@@ -272,22 +362,53 @@ def get_view(pid, token, admin_token):
     return v
 
 
+def sanitize_view(v):
+    """Defensive: never let one malformed row break the whole page."""
+    def diets(x):
+        return clean_diets(x) if isinstance(x, list) else []
+    def size(x):
+        return x if isinstance(x, int) and 1 <= x <= 20 else 1
+    slots = v["potluck"].get("slots")
+    v["potluck"]["slots"] = clean_slots(slots if isinstance(slots, dict) else {c: 0 for c in CATEGORIES})
+    v["attendees"] = [{**a, "party_size": size(a.get("party_size"))} for a in v["attendees"]]
+    v["needs"] = [{"party_size": size(n.get("party_size")), "needs": diets(n.get("needs"))}
+                  for n in v["needs"]]
+    v["dishes"] = [{**d, "diet": diets(d.get("diet")),
+                    "serves": d["serves"] if isinstance(d.get("serves"), int) else None}
+                   for d in v["dishes"] if d.get("category") in CATEGORIES]
+    if v.get("me"):
+        v["me"]["needs"] = diets(v["me"].get("needs"))
+    return v
+
+
 def public_view(v):
+    v = sanitize_view(v)
     me = v["me"]
+    admin = bool(v["is_admin"])
     by_id = {a["id"]: a for a in v["attendees"]}
+    summary = build_summary(v["potluck"], v["attendees"], v["needs"], v["dishes"])
+    if not admin:
+        # Privacy: neighbors see which diets need covering, never how many households
+        # or people have them (counts + guest sizes would let anyone match needs to names).
+        for c in summary["coverage"]:
+            c.pop("households", None)
+            c.pop("people", None)
     return {
         "potluck": v["potluck"],
-        "attendees": v["attendees"],
+        # Apartment numbers and group sizes are only shown to the host (and to yourself).
+        "attendees": [{"id": a["id"], "name": a["name"], "is_host": bool(a.get("is_host")),
+                       **({"unit": a["unit"], "party_size": a["party_size"]} if admin else {})}
+                      for a in v["attendees"]],
         "dishes": [{
             "id": d["id"], "name": d["name"], "category": d["category"],
             "diet": d["diet"], "contains": d["contains"], "serves": d["serves"],
             "by": by_id[d["attendee_id"]]["name"] if d["attendee_id"] in by_id else "?",
-            "by_unit": (by_id[d["attendee_id"]]["unit"] or "") if d["attendee_id"] in by_id else "",
+            "by_unit": ((by_id[d["attendee_id"]]["unit"] or "") if admin and d["attendee_id"] in by_id else ""),
             "mine": bool(me and d["attendee_id"] == me["id"]),
         } for d in v["dishes"]],
-        "summary": build_summary(v["potluck"], v["attendees"], v["needs"], v["dishes"]),
+        "summary": summary,
         "me": me,
-        "is_admin": bool(v["is_admin"]),
+        "is_admin": admin,
         "options": {"categories": CATEGORIES, "diets": DIETS},
     }
 
@@ -296,13 +417,20 @@ def public_view(v):
 # API handlers
 # --------------------------------------------------------------------------
 
+ID_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"   # no 0/o, 1/l/i: easy to type from a flyer
+
+
+def new_potluck_id():
+    return "".join(secrets.choice(ID_ALPHABET) for _ in range(10))   # ~49 bits
+
+
 def api_create_potluck(body, **_):
     host = body.get("host") if isinstance(body.get("host"), dict) else {}
     p = {
-        "id": secrets.token_urlsafe(6).replace("-", "x").replace("_", "y"),
+        "id": new_potluck_id(),
         "title": clean_str(body.get("title"), "Potluck name", 80, required=True),
-        "date": clean_str(body.get("date"), "Date", 10),
-        "time": clean_str(body.get("time"), "Time", 5),
+        "date": clean_date(body.get("date")),
+        "time": clean_time(body.get("time")),
         "location": clean_str(body.get("location"), "Location", 120),
         "description": clean_str(body.get("description"), "Description", 500),
         "admin_token": secrets.token_urlsafe(18),
@@ -320,16 +448,26 @@ def api_get_potluck(pid, token, admin_token, **_):
     return 200, public_view(get_view(pid, token, admin_token))
 
 
-def api_update_potluck(pid, body, admin_token, **_):
+def api_update_potluck(pid, body, token, admin_token, **_):
+    current = get_view(pid, token, admin_token)
+    if not current["is_admin"]:
+        raise HTTPError(403, "forbidden", "Only the host can change this.")
     fields = {}
-    for key, label, n in (("title", "Potluck name", 80), ("date", "Date", 10), ("time", "Time", 5),
-                          ("location", "Location", 120), ("description", "Description", 500)):
+    for key, label, n in (("title", "Potluck name", 80), ("location", "Location", 120),
+                          ("description", "Description", 500)):
         if key in body:
             fields[key] = clean_str(body[key], label, n, required=(key == "title"))
+    if "date" in body:
+        fields["date"] = clean_date(body["date"])
+    if "time" in body:
+        fields["time"] = clean_time(body["time"])
     if "slots" in body:
-        fields["slots"] = clean_slots(body["slots"])
+        fields["slots"] = clean_slots(body["slots"], base=sanitize_view(current)["potluck"]["slots"])
+        if sum(fields["slots"].values()) == 0:
+            raise HTTPError(400, "bad_request", "Keep at least one dish spot.")
     check(STORE.update_potluck(pid, admin_token, fields), "Only the host can change this.")
-    return 200, public_view(get_view(pid, None, admin_token))
+    # Pass the caller's own token too, so the host's "You" panel doesn't flicker to "Join".
+    return 200, public_view(get_view(pid, token, admin_token))
 
 
 def api_join(pid, body, **_):
@@ -352,17 +490,29 @@ def api_update_me(pid, body, token, **_):
     return 200, {"ok": True}
 
 
+def api_remove_attendee(pid, attendee_id, admin_token, **_):
+    res = STORE.remove_attendee(pid, admin_token, attendee_id)
+    if (res or {}).get("error") == "gone":
+        raise HTTPError(404, "not_found", "That guest is already gone (or is the host).")
+    check(res, "Only the host can remove guests.")
+    return 200, {"ok": True}
+
+
+def api_config(**_):
+    return 200, {"demo_id": os.environ.get("DEMO_POTLUCK_ID") or DEMO_ID or None}
+
+
 def api_leave(pid, token, **_):
     check(STORE.leave(pid, token), "You're not on this potluck.")
     return 200, {"ok": True}
 
 
-def api_similar(pid, query, **_):
+def api_similar(pid, query, token, **_):
     name = (query.get("name") or "").strip()[:80]
-    v = get_view(pid, None, None)
-    if len(name) < 3:
-        return 200, {"matches": []}
-    return 200, {"matches": find_similar(name, v["dishes"])}
+    v = get_view(pid, token, None)
+    me = v["me"]
+    return 200, {"matches": [{k: m[k] for k in ("name", "category", "mine")}
+                             for m in find_similar(name, v["dishes"], my_id=me["id"] if me else None)]}
 
 
 def api_add_dish(pid, body, token, **_):
@@ -375,14 +525,16 @@ def api_add_dish(pid, body, token, **_):
     }
     if dish["category"] not in CATEGORIES:
         raise HTTPError(400, "bad_request", "Pick a course for your dish.")
+    check_conflicts(dish["diet"], dish["contains"])
     v = get_view(pid, token, None)
     if not v["me"]:
         raise HTTPError(403, "forbidden", "Join the potluck before signing up for a dish.")
     if not body.get("confirm_duplicate"):
-        matches = find_similar(dish["name"], v["dishes"])
+        matches = find_similar(dish["name"], v["dishes"], my_id=v["me"]["id"])
         if matches:
-            raise HTTPError(409, "similar",
-                            f"Someone is already bringing “{matches[0]['name']}”.", matches=matches)
+            who = "You're" if matches[0]["mine"] else "Someone is"
+            raise HTTPError(409, "similar", f"{who} already bringing “{matches[0]['name']}”.",
+                            matches=[{k: m[k] for k in ("name", "category", "mine")} for m in matches])
     # The slot limit is re-checked atomically inside the database.
     res = check(STORE.add_dish(pid, token, dish), "Join the potluck before signing up for a dish.")
     if res.get("error") == "full":
@@ -406,6 +558,8 @@ ROUTES = [
     ("POST", r"^/api/potlucks/(?P<pid>[\w-]+)/attendees$", api_join),
     ("PATCH", r"^/api/potlucks/(?P<pid>[\w-]+)/me$", api_update_me),
     ("DELETE", r"^/api/potlucks/(?P<pid>[\w-]+)/me$", api_leave),
+    ("DELETE", r"^/api/potlucks/(?P<pid>[\w-]+)/attendees/(?P<attendee_id>\d+)$", api_remove_attendee),
+    ("GET", r"^/api/config$", api_config),
     ("GET", r"^/api/potlucks/(?P<pid>[\w-]+)/similar$", api_similar),
     ("POST", r"^/api/potlucks/(?P<pid>[\w-]+)/dishes$", api_add_dish),
     ("DELETE", r"^/api/potlucks/(?P<pid>[\w-]+)/dishes/(?P<dish_id>\d+)$", api_delete_dish),
@@ -413,28 +567,43 @@ ROUTES = [
 ROUTES = [(m, re.compile(p), f) for m, p, f in ROUTES]
 
 
-
 # --------------------------------------------------------------------------
 # WSGI app
 # --------------------------------------------------------------------------
 
+SECURITY_HEADERS = [
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "no-referrer"),
+    ("X-Frame-Options", "DENY"),
+    ("Content-Security-Policy",
+     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+     "font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
+     "form-action 'self'"),
+]
+TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
+
+
+def plain_404(start_response):
+    start_response("404 Not Found", [("Content-Type", "text/plain")] + SECURITY_HEADERS)
+    return [b"Not found"]
+
+
 def json_response(start_response, status, payload):
     body = json.dumps(payload).encode()
     reason = {200: "OK", 201: "Created", 400: "Bad Request", 403: "Forbidden",
-              404: "Not Found", 405: "Method Not Allowed", 409: "Conflict",
+              404: "Not Found", 405: "Method Not Allowed", 409: "Conflict", 415: "Unsupported Media Type",
               413: "Payload Too Large", 500: "Internal Server Error", 503: "Service Unavailable"}.get(status, "OK")
     start_response(f"{status} {reason}", [
         ("Content-Type", "application/json; charset=utf-8"),
         ("Content-Length", str(len(body))),
         ("Cache-Control", "no-store"),
-    ])
+    ] + SECURITY_HEADERS)
     return [body]
 
 
 def serve_file(start_response, path, cache=True):
     if not os.path.isfile(path):
-        start_response("404 Not Found", [("Content-Type", "text/plain")])
-        return [b"Not found"]
+        return plain_404(start_response)
     ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
     if ctype.startswith("text/") or ctype in ("application/javascript", "image/svg+xml"):
         ctype += "; charset=utf-8"
@@ -444,8 +613,7 @@ def serve_file(start_response, path, cache=True):
         ("Content-Type", ctype),
         ("Content-Length", str(len(data))),
         ("Cache-Control", "public, max-age=300" if cache else "no-cache"),
-        ("X-Content-Type-Options", "nosniff"),
-    ])
+    ] + SECURITY_HEADERS)
     return [data]
 
 
@@ -467,18 +635,16 @@ def application(environ, start_response):
         root = os.path.realpath(STATIC_DIR)
         full = os.path.realpath(os.path.join(root, path[len("/static/"):].lstrip("/\\")))
         if not full.startswith(root + os.sep):   # blocks ../ path traversal
-            start_response("404 Not Found", [("Content-Type", "text/plain")])
-            return [b"Not found"]
+            return plain_404(start_response)
         return serve_file(start_response, full)
 
     if not path.startswith("/api/"):
-        # Single-page app: "/", "/p/<id>", "/p/<id>/flyer" all load index.html
-        if path == "/" or re.match(r"^/p/[\w-]+(/flyer)?/?$", path):
+        # Single-page app: "/", "/p/<id>", "/p/<id>/flyer", "/p/<id>/labels" load index.html
+        if path == "/" or re.match(r"^/p/[\w-]+(/flyer|/labels)?/?$", path):
             return serve_file(start_response, os.path.join(STATIC_DIR, "index.html"), cache=False)
         if path == "/favicon.ico":
             return serve_file(start_response, os.path.join(STATIC_DIR, "favicon.svg"))
-        start_response("404 Not Found", [("Content-Type", "text/plain")])
-        return [b"Not found"]
+        return plain_404(start_response)
 
     try:
         for m, pattern, handler in ROUTES:
@@ -489,27 +655,33 @@ def application(environ, start_response):
                 continue
             body = {}
             if method in ("POST", "PATCH", "PUT"):
+                # JSON only: also blocks simple cross-site form posts (they can't send this type).
+                if not environ.get("CONTENT_TYPE", "").lower().startswith("application/json"):
+                    raise HTTPError(415, "bad_request", "Send JSON (Content-Type: application/json).")
                 try:
                     length = int(environ.get("CONTENT_LENGTH") or 0)
                 except ValueError:
                     length = 0
-                if length > MAX_BODY:
+                if length < 0 or length > MAX_BODY:
                     raise HTTPError(413, "too_large", "Request too large.")
                 raw = environ["wsgi.input"].read(length) if length else b""
                 try:
                     body = json.loads(raw or b"{}")
-                except ValueError:
+                except (ValueError, RecursionError):
                     raise HTTPError(400, "bad_request", "Invalid JSON.")
                 if not isinstance(body, dict):
                     raise HTTPError(400, "bad_request", "Invalid JSON.")
             kwargs = dict(match.groupdict())
-            if "dish_id" in kwargs:
-                kwargs["dish_id"] = int(kwargs["dish_id"])
+            for k in ("dish_id", "attendee_id"):
+                if k in kwargs:
+                    kwargs[k] = int(kwargs[k])
+            tok = environ.get("HTTP_X_TOKEN", "")
+            adm = environ.get("HTTP_X_ADMIN_TOKEN", "")
             status, payload = handler(
                 body=body,
                 query=parse_query(environ.get("QUERY_STRING", "")),
-                token=environ.get("HTTP_X_TOKEN", ""),
-                admin_token=environ.get("HTTP_X_ADMIN_TOKEN", ""),
+                token=tok if TOKEN_RE.match(tok) else "",
+                admin_token=adm if TOKEN_RE.match(adm) else "",
                 **kwargs)
             return json_response(start_response, status, payload)
         if any(p.match(path) for _, p, _ in ROUTES):
@@ -568,6 +740,8 @@ def seed_demo():
         ("Marcus", "Brownies", "dessert", ["vegetarian"], "wheat, egg, dairy, walnuts", 16),
         ("Sam & Jo", "Paper plates, cups & napkins", "supplies", [], "", None),
     ]
+    global DEMO_ID
+    DEMO_ID = pid
     for who_, name, cat, diet, contains, serves in dishes:
         api_add_dish(pid, {"name": name, "category": cat, "diet": diet, "contains": contains,
                            "serves": serves, "confirm_duplicate": True}, tokens[who_])
@@ -585,7 +759,7 @@ def main():
     if "--seed" in sys.argv:
         pid, admin, me = seed_demo()
         print(f"Demo potluck created:  http://localhost:{port}/p/{pid}")
-        print(f"Host link (keep private): http://localhost:{port}/p/{pid}?host={admin}&me={me}")
+        print(f"Host link (keep private): http://localhost:{port}/p/{pid}#host={admin}&me={me}")
     server = make_server(host, port, application, server_class=ThreadingWSGIServer)
     print(f"Potluck Block running on http://localhost:{port}  (Ctrl+C to stop)")
     try:

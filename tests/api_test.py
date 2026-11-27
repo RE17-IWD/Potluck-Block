@@ -47,3 +47,35 @@ for p in ["/","/p/"+pid,"/p/"+pid+"/flyer","/static/app.js","/static/../app.py",
     try: st=urllib.request.urlopen(B+p).status
     except urllib.error.HTTPError as e: st=e.code
     print("   ",st,p)
+
+# ---- hardening checks (added after the security review) ----
+s,r=call("POST","/api/potlucks",{"title":"Caps","host":{"name":"Host"},"slots":{"main":10,"side":10}})
+pid2,adm2,ht2=r["id"],r["admin_token"],r["attendee_token"]
+ok(all(c in "abcdefghjkmnpqrstuvwxyz23456789" for c in pid2) and len(pid2)==10,"easy-to-type potluck id: "+pid2)
+s,r=call("POST",f"/api/potlucks/{pid2}/attendees",{"name":"Ry​an‮","unit":"4A","party_size":3,"needs":["halal"]}); g=r["attendee_token"]; gid=r["attendee_id"]
+s,r=call("GET",f"/api/potlucks/{pid2}",tok=g)
+ok([a["name"] for a in r["attendees"]]==["Host","Ryan"],"invisible characters stripped from names")
+ok(all("unit" not in a and "party_size" not in a for a in r["attendees"]),"neighbors can't see units/group sizes")
+ok(all("households" not in c and "people" not in c for c in r["summary"]["coverage"]),"neighbors can't see need counts")
+ok(r["me"]["unit"]=="4A" and r["me"]["party_size"]==3,"you can still see your own info")
+s,r=call("GET",f"/api/potlucks/{pid2}",adm=adm2)
+ok(any(a.get("unit")=="4A" for a in r["attendees"]) and r["summary"]["coverage"][0].get("households")==1,"host sees units and counts")
+ok([a["is_host"] for a in r["attendees"]]==[True,False],"host is marked")
+codes=[call("POST",f"/api/potlucks/{pid2}/dishes",{"name":f"Dish number {i} {'abcd'[i]*5}","category":"main","confirm_duplicate":True},tok=g)[0] for i in range(4)]
+ok(codes==[201,201,201,409],f"max 3 dishes per person: {codes}")
+s,r=call("DELETE",f"/api/potlucks/{pid2}/attendees/{gid}",tok=g); ok(s==403,"neighbor can't remove guests")
+s,r=call("GET",f"/api/potlucks/{pid2}",adm=adm2); hid=[a["id"] for a in r["attendees"] if a["is_host"]][0]
+s,r=call("DELETE",f"/api/potlucks/{pid2}/attendees/{hid}",adm=adm2); ok(s==404,"host entry can't be removed")
+s,r=call("DELETE",f"/api/potlucks/{pid2}/attendees/{gid}",adm=adm2); ok(s==200,"host removes a guest")
+s,r=call("GET",f"/api/potlucks/{pid2}",adm=adm2); ok(len(r["dishes"])==0 and len(r["attendees"])==1,"their dishes went with them")
+s,r=call("POST",f"/api/potlucks/{pid2}/attendees",{"name":"Big","party_size":1e400}); ok(s==400,"huge number -> 400, not 500")
+s,r=call("POST",f"/api/potlucks/{pid2}/attendees",{"name":"Bool","party_size":True}); ok(s==400,"boolean number -> 400")
+s,r=call("GET",f"/api/potlucks/{pid2}",tok="x'; drop table potlucks;--"); ok(s==200 and r["me"] is None,"malformed token ignored")
+req=urllib.request.Request(B+"/api/potlucks",data=b'{"title":"x","host":{"name":"y"}}',headers={"Content-Type":"text/plain"},method="POST")
+try: st=urllib.request.urlopen(req).status
+except urllib.error.HTTPError as e: st=e.code
+ok(st==415,"non-JSON POST rejected (blocks cross-site form posts)")
+req=urllib.request.Request(B+"/api/potlucks",data=b"["*20000,headers={"Content-Type":"application/json"},method="POST")
+try: st=urllib.request.urlopen(req).status
+except urllib.error.HTTPError as e: st=e.code
+ok(st==400,"deeply nested JSON -> 400")

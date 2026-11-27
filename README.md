@@ -1,16 +1,18 @@
-# 🍲 Potluck Block
+# 🍲 Block Potluck
 
-**Get your street or apartment building to actually eat together.**
+**Get your street or apartment building to actually eat together.** Live at <https://potluck-block.vercel.app>.
 
-Anyone can start a potluck in a minute and share a link (or a printed flyer with a QR code). Neighbors join without an account and sign up for dishes. The app keeps the menu balanced:
+Anyone can start a potluck in a minute and share a link, or a printed flyer with a QR code. Neighbors join without an account and sign up for dishes. The app keeps the menu balanced:
 
-- **Course slots.** The host picks how many mains, sides, desserts, drinks and supplies are needed. Once a course is full, it closes, so nobody ends up with five bags of chips.
-- **Duplicate detection.** "Mac n cheese" and "Baked Mac & Cheese" get flagged, both live while you type and again when you submit. You can still add yours if it really is different.
-- **Dietary needs, handled anonymously.** Households say what they can't eat. The *Dietary check* panel shows, without names, whether each group has enough to eat ("Halal: no main yet").
-- **"What should I bring?"** The app tells the next person what would help most, like *"A vegetarian main: 1 household has no main yet."* Tap the suggestion and the form fills itself in.
-- **Printable flyer + QR code**, for the lobby or a lamppost, because not every neighbor is in the group chat.
-- **Live updates.** Everyone's page refreshes every 5 seconds, so you see dishes appear as neighbors sign up.
-- **Host tools.** Change slot counts and remove any dish. The private host link lets you manage the potluck from another device.
+- **Course slots.** The host picks how many mains, sides, desserts, drinks and plates & cups are needed. Full courses close, so nobody ends up with five bags of chips.
+- **Duplicate detection.** "Mac n cheese" vs "Baked mac & cheese" gets flagged while you type and again on submit. It handles accents, plurals, typos and other alphabets. Tested on 88 real dish-name pairs.
+- **Diets, planned privately.** Guests say what their group avoids. Everyone sees which diets still need a dish ("No main labeled halal yet"), never who has them. A banner asks the next person to fill the gap, and one tap pre-fills the form.
+- **"What should I bring?"** Suggestions put the most helpful dish first. One "gluten-free + vegan main" covers vegan and vegetarian guests too.
+- **Catches contradictions.** "Nut-free" plus "contains pine nuts" is rejected.
+- **For neighbors without smartphones.** The flyer has a QR code and a paper sign-up box. On the day, the host prints a **label card for each dish** with its diet tags and allergens.
+- **Your own link.** After signing up you can save a personal link to change your dish from any phone. You can also add the event to your calendar.
+- **Host tools.** Edit event details, change course spots, remove any dish or guest, and save a private host link for other devices.
+- **Live updates.** Pages refresh quietly every 8 seconds, and only redraw when something changed, so typing and screen readers aren't interrupted.
 
 ## Tech
 
@@ -27,7 +29,7 @@ No accounts: when you join, the server gives your browser a random token (saved 
 ## Run it locally (30 seconds)
 
 ```bash
-cd block-potluck
+cd Potluck-Block
 python3 app.py --seed        # --seed adds a demo potluck with 7 households
 ```
 
@@ -35,10 +37,12 @@ Open <http://localhost:8000>. The terminal prints the demo potluck link and its 
 
 To test the multi-neighbor flow on one computer, open the potluck link in a normal window and in an incognito window. Each window counts as a different neighbor. To try it on your phone, use your computer's local IP (e.g. `http://192.168.1.20:8000`) while on the same Wi-Fi.
 
-Run the API tests while the server is running on port 8000:
+Tests (with the server running on port 8000):
 
 ```bash
-python3 tests/api_test.py
+python3 tests/api_test.py                              # 45 API checks
+python3 tests/race_test.py http://localhost:8000       # 12 people grab 1 spot at once -> exactly 1 wins
+python3 tests/ui_test.py http://localhost:8000 /tmp    # 25 browser checks (needs Playwright + Chrome)
 ```
 
 ## Hosting: Vercel + Supabase (live)
@@ -46,6 +50,12 @@ python3 tests/api_test.py
 **How it fits together:** Vercel runs `app.py` (it finds the WSGI `application` through `pyproject.toml`). When the environment variables `SUPABASE_URL` and `SUPABASE_KEY` are set, `storage.py` stores everything in Supabase. Without them it uses a local SQLite file.
 
 **Deploying = pushing.** Every push to `main` on GitHub redeploys the site in about a minute. There's nothing to do in the Vercel dashboard.
+
+**Security & privacy** (we ran an adversarial review before judging):
+- Personal and host links put the secret after `#`, so it's never sent to the server, logged, or leaked in Referer headers. The app checks the token is real before saving it and never silently swaps identities.
+- Neighbors never see apartment numbers, group sizes or how many households have a diet. Those details could be used to work out who has which need. The host sees them.
+- Limits: 3 dishes per person and 150 guests per potluck, enforced in the database. The host can remove spam guests.
+- Strict headers (CSP, `Referrer-Policy: no-referrer`, no framing), JSON-only writes (blocks cross-site form posts), and invisible/RTL characters stripped from names.
 
 **Database security.** `supabase/schema.sql` creates three tables (`potlucks`, `attendees`, `dishes`) with Row Level Security turned on and no policies, so they can't be read through Supabase's public API. The app only calls a small set of `bp_*` Postgres functions. Each one checks the caller's random token, never returns tokens, and never pairs dietary needs with names. `bp_add_dish` locks the potluck row so two people can't take the last spot at the same moment.
 
