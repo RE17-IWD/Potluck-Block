@@ -28,6 +28,8 @@
   const plural = (n, one, many) => `${n} ${n === 1 ? one : (many || one + "s")}`;
   const ico = (e) => `<span aria-hidden="true">${e}</span>`;
   const dietLabel = (needs) => needs.map((n) => DIET_SHORT[n] || n).join(" + ");
+  // Vegan already means vegetarian and dairy-free, so don't repeat those tags
+  const shownDiets = (diet) => diet.filter((t) => !(diet.includes("vegan") && (t === "vegetarian" || t === "dairy-free")));
 
   let toastTimer;
   function toast(msg, isErr) {
@@ -92,17 +94,44 @@
     if (!y || !m || !d) return null;
     return new Date(y, m - 1, d);
   }
+  const yearOpt = (dt) => (dt.getFullYear() !== new Date().getFullYear() ? { year: "numeric" } : {});
   function fmtDate(date, time) {
     const dt = parseDate(date);
     if (!dt) return time ? fmtTime(time) : "";
-    const ds = dt.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+    const ds = dt.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", ...yearOpt(dt) });
     return time ? `${ds} · ${fmtTime(time)}` : ds;
   }
   function fmtDateLong(date, time) {
     const dt = parseDate(date);
     if (!dt) return time ? fmtTime(time) : "";
-    const ds = dt.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
+    const ds = dt.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric", ...yearOpt(dt) });
     return time ? `${ds} at ${fmtTime(time)}` : ds;
+  }
+  const myTz = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch { return ""; } };
+  // "(Pacific time)" when the viewer is in a different time zone than the event
+  function tzNote(p) {
+    if (!p.tz || !p.time || p.tz === myTz()) return "";
+    try {
+      const name = new Intl.DateTimeFormat(undefined, { timeZone: p.tz, timeZoneName: "long" })
+        .formatToParts(new Date()).find((x) => x.type === "timeZoneName")?.value || p.tz;
+      return ` (${name.replace(/ Standard| Daylight/, "")})`;
+    } catch { return ""; }
+  }
+  // Wall-clock time in an IANA zone -> UTC Date (no libraries needed)
+  function zonedToUtc(y, mo, d, h, mi, tz) {
+    const guess = Date.UTC(y, mo, d, h, mi);
+    if (!tz) return new Date(y, mo, d, h, mi);
+    try {
+      const offsetAt = (ms) => {
+        const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: tz, hourCycle: "h23",
+          year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })
+          .formatToParts(new Date(ms)).map((x) => [x.type, x.value]));
+        return Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour, +parts.minute) - ms;
+      };
+      let t = guess - offsetAt(guess);
+      t = guess - offsetAt(t);
+      return new Date(t);
+    } catch { return new Date(y, mo, d, h, mi); }
   }
 
   const chipsHTML = (name, legend, selected = []) => `
@@ -142,7 +171,7 @@
     const dt = parseDate(p.date);
     if (!dt) return null;
     const [h, mi] = (p.time || "17:00").split(":").map(Number);
-    const start = new Date(dt.getFullYear(), dt.getMonth(), dt.getDate(), h || 0, mi || 0);
+    const start = zonedToUtc(dt.getFullYear(), dt.getMonth(), dt.getDate(), h || 0, mi || 0, p.tz);
     const end = new Date(start.getTime() + 3 * 3600e3);
     const f = (d) => d.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
     const clean = (s) => String(s || "").replace(/([,;\\])/g, "\\$1").replace(/\n/g, "\\n");
@@ -253,7 +282,7 @@
           <div class="sheet-demo" aria-label="Example: a potluck sign-up sheet filling itself in" role="img">
             <div class="clip" aria-hidden="true"></div>
             <h3>Maple Court Winter Potluck</h3>
-            <div class="sub">Sat, Dec 13, 5:30 PM, in the courtyard</div>
+            <div class="sub">Sun, Dec 13, 5:30 PM, in the courtyard</div>
             <div aria-hidden="true">
               <div class="course-title"><span>Mains</span><span id="d-count">1 / 3</span></div>
               <div id="d-mains">
@@ -314,7 +343,7 @@
             <label for="title" style="margin-top:0">Potluck name</label>
             <input type="text" id="title" name="title" maxlength="80" placeholder="Maple Court Winter Potluck" required>
             <div class="field-row">
-              <div><label for="date">Date</label><input type="date" id="date" name="date" required></div>
+              <div><label for="date">Date</label><input type="date" id="date" name="date" min="${new Date().toLocaleDateString("en-CA")}" required></div>
               <div><label for="time">Time</label><input type="time" id="time" name="time" value="17:30"></div>
             </div>
             <label for="location">Where</label>
@@ -331,7 +360,7 @@
               <div><label for="hunit">Apt or house # <span class="opt">(optional)</span></label><input type="text" id="hunit" maxlength="30" placeholder="2B"></div>
             </div>
             <label for="hsize">How many people, including you?</label>
-            <input type="number" id="hsize" min="1" max="20" value="1" inputmode="numeric">
+            <input type="number" id="hsize" min="1" max="12" value="1" inputmode="numeric">
             ${chipsHTML("hneeds", 'Does anyone in your group avoid certain foods? <span class="opt">(optional)</span>')}
             <div id="create-err" role="alert"></div>
             <button class="btn primary block" type="submit">Start potluck</button>
@@ -368,7 +397,7 @@
       try {
         const res = await api("POST", "/api/potlucks", {
           title, date: $("#date").value, time: $("#time").value,
-          location: $("#location").value, description: $("#description").value, slots,
+          location: $("#location").value, description: $("#description").value, slots, tz: myTz(),
           host: { name: hname, unit: $("#hunit").value, party_size: Number($("#hsize").value) || 1, needs: checked(form, "hneeds") },
         });
         saveCreds(res.id, { admin_token: res.admin_token, attendee_token: res.attendee_token });
@@ -557,7 +586,8 @@
   function stillNeeded() {
     return state.summary.slots
       .filter((s) => s.needed - s.filled > 0)
-      .map((s) => `${s.needed - s.filled} ${(s.needed - s.filled === 1 ? CATS[s.category].one : CATS[s.category].label).toLowerCase()}`);
+      .map((s) => s.category === "supplies" ? "plates & cups"
+        : `${s.needed - s.filled} ${(s.needed - s.filled === 1 ? CATS[s.category].one : CATS[s.category].label).toLowerCase()}`);
   }
 
   function paintEvent() {
@@ -570,15 +600,16 @@
     $("#event").innerHTML = `
       <h1>${esc(p.title)}</h1>
       <div class="meta">
-        ${p.date || p.time ? `<span>${ico("📅")} ${esc(fmtDate(p.date, p.time))}</span>` : ""}
+        ${p.date || p.time ? `<span>${ico("📅")} ${esc(fmtDate(p.date, p.time) + tzNote(p))}</span>` : ""}
         ${p.location ? `<span>${ico("📍")} ${esc(p.location)}</span>` : ""}
         ${p.host_name ? `<span>${ico("👋")} Hosted by ${esc(p.host_name)}</span>` : ""}
       </div>
       ${p.description ? `<p class="desc">${esc(p.description)}</p>` : ""}
       <p class="needed">${needed.length ? `Still needed: <b>${esc(needed.join(" · "))}</b>` : "Every dish spot is filled. Thanks, neighbors!"}</p>
-      ${gap && sug0 && sug0.diet.length ? `
+      ${p.is_past ? `<div class="alert warn">${ico("📅")} This potluck already happened, so sign-ups are closed.</div>` : ""}
+      ${!p.is_past && gap && sug0 && sug0.diet.length ? `
         <div class="gap-banner" role="status">
-          <span>${ico("⚠️")} No main dish labeled ${esc(dietLabel(gap.needs).toLowerCase())} yet, and someone coming needs one. Can you bring one?</span>
+          <span>${ico("⚠️")} ${gap.needs.length > 2 ? "No main dish yet that fits everyone's food needs." : `No main dish labeled ${esc(dietLabel(gap.needs).toLowerCase())} yet, and someone coming needs one.`} Can you bring one?</span>
           <button class="btn small" data-suggest="0">I'll bring it</button>
         </div>` : ""}
       <div class="actions" style="margin-top:14px">
@@ -625,8 +656,7 @@
   }
 
   function dishHTML(d, isAdmin) {
-    const tags = d.diet.filter((t) => !(t === "vegetarian" && d.diet.includes("vegan")) && !(t === "dairy-free" && d.diet.includes("vegan")))
-      .map((t) => `<span class="tag">${DIET_SHORT[t]}</span>`).join("");
+    const tags = shownDiets(d.diet).map((t) => `<span class="tag">${DIET_SHORT[t]}</span>`).join("");
     const contains = d.contains ? `<div class="contains">${ico("⚠")} Contains ${esc(d.contains)}</div>` : "";
     const canRemove = d.mine || isAdmin;
     return `
@@ -655,7 +685,7 @@
           <span class="small">${detail}</span>
         </div></li>`;
       }).join("")}</ul>`
-        : `<p class="muted small">No food needs shared yet. When neighbors join, the diets that need covering show up here, never who has them.</p>`}
+        : `<p class="muted small">No food needs shared yet. When neighbors join, the diets that need covering show up here, not who has them.</p>`}
       ${state.is_admin && (state.summary.host_hints || []).length ? state.summary.host_hints.map((h) => `<div class="alert warn">${ico("💡")} ${esc(h)}</div>`).join("") : ""}
       ${cov.length && state.is_admin ? `<p class="note">Only you (the host) see how many households have each need.</p>` : ""}`;
   }
@@ -697,7 +727,10 @@
       <button class="btn small" style="margin-top:10px" data-save-slots>Save spots</button>
       <h3>On the day</h3>
       <p class="small" style="margin:0 0 8px"><a href="/p/${esc(p.id)}/labels" data-nav>Print dish labels</a>: one card per dish with its diet tags and allergens, to put next to the food.</p>
-      <p class="note">You can remove any dish with ✕. <button class="linkbtn" data-save-host>Save your host link</button> (you need it to manage this potluck from another phone).</p>`;
+      <p class="note">You can remove any dish with ✕. <button class="linkbtn" data-save-host>Save your host link</button> (you need it to manage this potluck from another phone).</p>
+      <h3>Done with it?</h3>
+      <button class="btn small danger" data-delete-potluck>Delete this potluck</button>
+      <p class="note">Removes the page, the guest list and every dish for good.</p>`;
     wireSteppers(el);
     $("#edit-event", el).addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -715,20 +748,34 @@
 
   // ----- "You" panel -----
   function youMode() {
+    if (state.potluck.is_past) return state.me && state.dishes.some((d) => d.mine) ? "done" : "closed";
+    const anyOpen = state.summary.slots.some((s) => s.needed > s.filled);
     if (!state.me) return "join";
     if (ui.editing) return "edit";
     const mine = state.dishes.some((d) => d.mine);
-    return mine && !ui.adding ? "done" : "form";
+    if (mine && !ui.adding) return "done";
+    return anyOpen ? "form" : "allfull";
   }
 
   function paintYou() {
     const el = $("#you");
     const me = state.me;
     const mode = youMode();
-    const key = `${mode}:${me ? me.id : ""}`;
+    const key = `${mode}:${me ? me.id : ""}`;   // modes: join, edit, done, form, allfull, closed
     if (ui.youKey === key) { updateYouLive(); return; }
     ui.youKey = key;
 
+    if (mode === "closed") {
+      el.innerHTML = `<h2>Sign-ups are closed</h2><p class="muted">This potluck already happened. Thanks to everyone who came!</p>`;
+      return;
+    }
+    if (mode === "allfull") {
+      el.innerHTML = `
+        <div class="done-card"><h3>${ico("🎉")} Every dish spot is filled</h3>
+        <p class="small" style="margin:6px 0 0">You're on the guest list, so just come and enjoy. ${esc(whenWhere())}</p></div>
+        <p class="note">On the guest list as ${esc(me.name)}. <button class="linkbtn" data-edit-me>Change my info</button> · <button class="linkbtn" data-leave>Can't make it?</button></p>`;
+      return;
+    }
     if (mode === "join") {
       el.innerHTML = `
         <h2>Step 1 of 2: Tell us you're coming</h2>
@@ -738,9 +785,10 @@
             <div><label for="junit">Apt or house # <span class="opt">(optional)</span></label><input type="text" id="junit" maxlength="30" placeholder="4A"></div>
           </div>
           <label for="jsize">How many people, including you?</label>
-          <input type="number" id="jsize" min="1" max="20" value="1" inputmode="numeric">
+          <input type="number" id="jsize" min="1" max="12" value="1" inputmode="numeric">
           ${chipsHTML("jneeds", 'Does anyone in your group avoid certain foods? <span class="opt">(optional)</span>')}
-          <p class="note">${ico("🔒")} Neighbors see which diets need covering, never who has them. Only the host sees your apartment number and group size.</p>
+          <label class="check"><input type="checkbox" id="jprivate"> Only share my food needs with the host</label>
+          <p class="note">${ico("🔒")} Neighbors see which diets still need a dish, not who has them. In a small group they might be able to guess, so you can keep your needs between you and the host. Only the host sees your apartment number and group size.</p>
           <div id="join-err" role="alert"></div>
           <button class="btn primary block" type="submit">I'm coming</button>
         </form>`;
@@ -757,8 +805,9 @@
             <div><label for="eunit">Apt or house #</label><input type="text" id="eunit" maxlength="30" value="${esc(me.unit || "")}"></div>
           </div>
           <label for="esize">How many people, including you?</label>
-          <input type="number" id="esize" min="1" max="20" value="${me.party_size}">
+          <input type="number" id="esize" min="1" max="12" value="${me.party_size}">
           ${chipsHTML("eneeds", "Foods your group avoids", me.needs)}
+          <label class="check"><input type="checkbox" id="eprivate" ${me.needs_private ? "checked" : ""}> Only share my food needs with the host</label>
           <button class="btn primary block" type="submit">Save</button>
           <div class="row" style="justify-content:space-between;margin-top:8px">
             <button type="button" class="btn ghost small" data-cancel-edit>Cancel</button>
@@ -890,6 +939,7 @@
     try {
       const r = await api("POST", `/api/potlucks/${ui.pid}/attendees`, {
         name, unit: $("#junit").value, party_size: Number($("#jsize").value) || 1, needs: checked(form, "jneeds"),
+        needs_private: $("#jprivate").checked,
       }, ui.pid);
       saveCreds(ui.pid, { attendee_token: r.attendee_token });
       toast("You're on the list! Now pick something to bring.");
@@ -908,6 +958,7 @@
       await api("PATCH", `/api/potlucks/${ui.pid}/me`, {
         name: $("#ename").value, unit: $("#eunit").value,
         party_size: Number($("#esize").value) || 1, needs: checked(form, "eneeds"),
+        needs_private: $("#eprivate").checked,
       }, ui.pid);
       ui.editing = false;
       toast("Saved");
@@ -1041,6 +1092,17 @@
       } catch (ex) { toast(ex.message, true); }
       return;
     }
+    if (t.closest("[data-delete-potluck]")) {
+      if (!window.confirm(`Delete “${state.potluck.title}” for everyone? This can't be undone.`)) return;
+      try {
+        await api("DELETE", `/api/potlucks/${ui.pid}`, null, ui.pid);
+        store.set("list", store.get("list", []).filter((x) => x.id !== ui.pid));
+        store.set("p:" + ui.pid, {});
+        toast("Potluck deleted");
+        go("/");
+      } catch (ex) { toast(ex.message, true); }
+      return;
+    }
     if (t.closest("[data-save-slots]")) {
       try {
         state = await api("PATCH", `/api/potlucks/${ui.pid}`, { slots: readSteppers($("#host")) }, ui.pid);
@@ -1108,7 +1170,7 @@
         ${food.length ? `<div class="labels">${food.map((d) => `
           <div class="label-card">
             <div class="dn">${esc(d.name)}</div>
-            <div class="tags">${d.diet.filter((t) => !(t === "vegetarian" && d.diet.includes("vegan"))).map((t) => `<span class="tag">${DIET_SHORT[t]}</span>`).join("") || `<span class="muted small">No diet tags</span>`}</div>
+            <div class="tags">${shownDiets(d.diet).map((t) => `<span class="tag">${DIET_SHORT[t]}</span>`).join("") || `<span class="muted small">No diet tags</span>`}</div>
             ${d.contains ? `<div class="warn">Contains: ${esc(d.contains)}</div>` : ""}
             <div class="who">from ${esc(d.by)}</div>
           </div>`).join("")}</div>

@@ -8,6 +8,8 @@ Both classes expose the same methods and return the same shapes:
     join(pid, att)                             -> {"id"} | {"error": "not_found"|"guest_limit"}
     update_me(pid, token, fields)              -> {"ok"} | {"error": "forbidden"}
     leave(pid, token)                          -> {"ok"} | {"error": "forbidden"}
+    rate(key, limit, seconds)                  -> True if allowed (and counted), False if over the limit
+    delete_potluck(pid, admin)                 -> {"ok"} | {"error": "not_found"|"forbidden"}
     remove_attendee(pid, admin, attendee_id)   -> {"ok"} | {"error": "not_found"|"forbidden"|"gone"}
     add_dish(pid, token, dish)                 -> {"id"} | {"error": "not_found"|"forbidden"|"full"|"dish_limit"|"bad_category", "limit"?}
     delete_dish(pid, dish_id, token, admin)    -> {"ok"} | {"error": "not_found"|"forbidden"}
@@ -33,6 +35,7 @@ class StorageError(Exception):
 
 
 GUEST_LIMIT = 150          # attendees per potluck
+PARTY_MAX = 12             # people per household
 DISH_LIMIT = 3             # dishes per attendee
 
 
@@ -69,6 +72,12 @@ class SupabaseStore:
     def view(self, pid, token, admin_token):
         return self._rpc("bp_view", pid=pid, tok=token or "", adm=admin_token or "")
 
+    def rate(self, key, limit, seconds):
+        return bool(self._rpc("bp_rate", k=key, lim=limit, secs=seconds))
+
+    def delete_potluck(self, pid, admin_token):
+        return self._rpc("bp_delete_potluck", pid=pid, adm=admin_token or "")
+
     def join(self, pid, att):
         return self._rpc("bp_join", pid=pid, att=att)
 
@@ -99,7 +108,7 @@ class SupabaseStore:
 SQLITE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS potlucks (
     id TEXT PRIMARY KEY, title TEXT NOT NULL, date TEXT, time TEXT, location TEXT,
-    description TEXT, host_name TEXT, admin_token TEXT NOT NULL, slots TEXT NOT NULL,
+    description TEXT, host_name TEXT, admin_token TEXT NOT NULL, slots TEXT NOT NULL, tz TEXT,
     created_at REAL NOT NULL DEFAULT (strftime('%s','now'))
 );
 CREATE TABLE IF NOT EXISTS attendees (
@@ -108,6 +117,7 @@ CREATE TABLE IF NOT EXISTS attendees (
     name TEXT NOT NULL, unit TEXT, party_size INTEGER NOT NULL DEFAULT 1,
     needs TEXT NOT NULL DEFAULT '[]', token TEXT NOT NULL UNIQUE,
     is_host INTEGER NOT NULL DEFAULT 0,
+    needs_private INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL DEFAULT (strftime('%s','now'))
 );
 CREATE TABLE IF NOT EXISTS dishes (
@@ -119,6 +129,8 @@ CREATE TABLE IF NOT EXISTS dishes (
     created_at REAL NOT NULL DEFAULT (strftime('%s','now'))
 );
 CREATE INDEX IF NOT EXISTS idx_att_potluck ON attendees(potluck_id);
+CREATE TABLE IF NOT EXISTS rate_hits (key TEXT NOT NULL, at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_rate ON rate_hits(key, at);
 CREATE INDEX IF NOT EXISTS idx_dish_potluck ON dishes(potluck_id);
 """
 
@@ -137,6 +149,11 @@ class SQLiteStore:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(attendees)")}
         if "is_host" not in cols:   # databases made by older versions
             conn.execute("ALTER TABLE attendees ADD COLUMN is_host INTEGER NOT NULL DEFAULT 0")
+        if "needs_private" not in cols:
+            conn.execute("ALTER TABLE attendees ADD COLUMN needs_private INTEGER NOT NULL DEFAULT 0")
+        pcols = {r[1] for r in conn.execute("PRAGMA table_info(potlucks)")}
+        if "tz" not in pcols:
+            conn.execute("ALTER TABLE potlucks ADD COLUMN tz TEXT")
         conn.close()
 
     def _conn(self):
@@ -144,6 +161,41 @@ class SQLiteStore:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         return conn
+
+    @staticmethod
+    def _name_taken(conn, pid, name, except_id=None):
+        rows = conn.execute("SELECT id, name FROM attendees WHERE potluck_id = ?", (pid,)).fetchall()
+        return any(r["name"].casefold() == name.casefold() and r["id"] != except_id for r in rows)
+
+    def rate(self, key, limit, seconds):
+        import time as _t
+        now = _t.time()
+        conn = self._conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM rate_hits WHERE key = ? AND at < ?", (key, now - seconds))
+            n = conn.execute("SELECT COUNT(*) FROM rate_hits WHERE key = ?", (key,)).fetchone()[0]
+            if n >= limit:
+                conn.execute("COMMIT")
+                return False
+            conn.execute("INSERT INTO rate_hits (key, at) VALUES (?, ?)", (key, now))
+            conn.execute("COMMIT")
+            return True
+        finally:
+            conn.close()
+
+    def delete_potluck(self, pid, admin_token):
+        conn = self._conn()
+        try:
+            pl = conn.execute("SELECT admin_token FROM potlucks WHERE id = ?", (pid,)).fetchone()
+            if not pl:
+                return {"error": "not_found"}
+            if not _eq(admin_token, pl["admin_token"]):
+                return {"error": "forbidden"}
+            conn.execute("DELETE FROM potlucks WHERE id = ?", (pid,))
+            return {"ok": True}
+        finally:
+            conn.close()
 
     def _me(self, conn, pid, token):
         if not token:
@@ -157,14 +209,14 @@ class SQLiteStore:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "INSERT INTO potlucks (id, title, date, time, location, description, host_name,"
-                " admin_token, slots) VALUES (?,?,?,?,?,?,?,?,?)",
+                " admin_token, slots, tz) VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (p["id"], p["title"], p["date"], p["time"], p["location"], p["description"],
-                 p["host_name"], p["admin_token"], json.dumps(p["slots"])))
+                 p["host_name"], p["admin_token"], json.dumps(p["slots"]), p.get("tz") or ""))
             conn.execute(
-                "INSERT INTO attendees (potluck_id, name, unit, party_size, needs, token, is_host)"
-                " VALUES (?,?,?,?,?,?,1)",
+                "INSERT INTO attendees (potluck_id, name, unit, party_size, needs, token, is_host,"
+                " needs_private) VALUES (?,?,?,?,?,?,1,?)",
                 (p["id"], host["name"], host["unit"], host["party_size"],
-                 json.dumps(host["needs"]), host["token"]))
+                 json.dumps(host["needs"]), host["token"], int(bool(host.get("needs_private")))))
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
@@ -184,16 +236,18 @@ class SQLiteStore:
             dishes = conn.execute("SELECT * FROM dishes WHERE potluck_id = ? ORDER BY id",
                                   (pid,)).fetchall()
             needs = sorted(
-                ({"party_size": a["party_size"], "needs": json.loads(a["needs"])}
+                ({"party_size": a["party_size"], "needs": json.loads(a["needs"]),
+                  "private": bool(a["needs_private"])}
                  for a in atts if json.loads(a["needs"])),
                 key=lambda n: (json.dumps(n["needs"]), n["party_size"]))
             return {
                 "potluck": {k: pl[k] for k in ("id", "title", "date", "time", "location",
-                                               "description", "host_name", "created_at")}
+                                               "description", "host_name", "created_at", "tz")}
                            | {"slots": json.loads(pl["slots"])},
                 "is_admin": _eq(admin_token, pl["admin_token"]),
                 "me": ({"id": me["id"], "name": me["name"], "unit": me["unit"],
-                        "party_size": me["party_size"], "needs": json.loads(me["needs"])}
+                        "party_size": me["party_size"], "needs": json.loads(me["needs"]),
+                        "needs_private": bool(me["needs_private"])}
                        if me else None),
                 "attendees": [{"id": a["id"], "name": a["name"], "unit": a["unit"],
                                "party_size": a["party_size"], "is_host": bool(a["is_host"])}
@@ -217,11 +271,14 @@ class SQLiteStore:
             if n >= GUEST_LIMIT:
                 conn.execute("ROLLBACK")
                 return {"error": "guest_limit"}
+            if self._name_taken(conn, pid, att["name"]):
+                conn.execute("ROLLBACK")
+                return {"error": "name_taken"}
             cur = conn.execute(
-                "INSERT INTO attendees (potluck_id, name, unit, party_size, needs, token)"
-                " VALUES (?,?,?,?,?,?)",
+                "INSERT INTO attendees (potluck_id, name, unit, party_size, needs, token, needs_private)"
+                " VALUES (?,?,?,?,?,?,?)",
                 (pid, att["name"], att["unit"], att["party_size"], json.dumps(att["needs"]),
-                 att["token"]))
+                 att["token"], int(bool(att.get("needs_private")))))
             conn.execute("COMMIT")
             return {"id": cur.lastrowid}
         except Exception:
@@ -251,8 +308,11 @@ class SQLiteStore:
             me = self._me(conn, pid, token)
             if not me:
                 return {"error": "forbidden"}
-            conn.execute("UPDATE attendees SET name=?, unit=?, party_size=?, needs=? WHERE id=?",
-                         (f["name"], f["unit"], f["party_size"], json.dumps(f["needs"]), me["id"]))
+            if self._name_taken(conn, pid, f["name"], except_id=me["id"]):
+                return {"error": "name_taken"}
+            conn.execute("UPDATE attendees SET name=?, unit=?, party_size=?, needs=?, needs_private=? WHERE id=?",
+                         (f["name"], f["unit"], f["party_size"], json.dumps(f["needs"]),
+                          int(bool(f.get("needs_private"))), me["id"]))
             return {"ok": True}
         finally:
             conn.close()

@@ -40,7 +40,7 @@ To test the multi-neighbor flow on one computer, open the potluck link in a norm
 Tests (with the server running on port 8000):
 
 ```bash
-python3 tests/api_test.py                              # 45 API checks
+python3 tests/api_test.py                              # 67 API checks (start the server with DISABLE_RATE_LIMITS=1)
 python3 tests/race_test.py http://localhost:8000       # 12 people grab 1 spot at once -> exactly 1 wins
 python3 tests/ui_test.py http://localhost:8000 /tmp    # 25 browser checks (needs Playwright + Chrome)
 ```
@@ -54,7 +54,9 @@ python3 tests/ui_test.py http://localhost:8000 /tmp    # 25 browser checks (need
 **Security & privacy** (we ran an adversarial review before judging):
 - Personal and host links put the secret after `#`, so it's never sent to the server, logged, or leaked in Referer headers. The app checks the token is real before saving it and never silently swaps identities.
 - Neighbors never see apartment numbers, group sizes or how many households have a diet. Those details could be used to work out who has which need. The host sees them.
-- Limits: 3 dishes per person and 150 guests per potluck, enforced in the database. The host can remove spam guests.
+- Limits: 3 dishes per person, 150 guests per potluck, groups of up to 12, no two guests with the same name, and per-connection rate limits (10 new potlucks and 30 sign-ups an hour; IPs are hashed, never stored). The host can remove guests or delete the whole potluck.
+- Neighbors see single diets ("Vegan") rather than exact combinations, which can point to one person. Guests can also choose "only share my food needs with the host". The page says honestly that in a small group people may be able to guess.
+- Diet tags are checked against the dish name and allergens: "Bacon dip" can't be vegetarian, "Pork buns" or anything with wine can't be halal, and "Walnut salad" can't be nut-free. Plant-based names like "vegan cheese" are allowed.
 - Strict headers (CSP, `Referrer-Policy: no-referrer`, no framing), JSON-only writes (blocks cross-site form posts), and invisible/RTL characters stripped from names.
 
 **Database security.** `supabase/schema.sql` creates three tables (`potlucks`, `attendees`, `dishes`) with Row Level Security turned on and no policies, so they can't be read through Supabase's public API. The app only calls a small set of `bp_*` Postgres functions. Each one checks the caller's random token, never returns tokens, and never pairs dietary needs with names. `bp_add_dish` locks the potluck row so two people can't take the last spot at the same moment.

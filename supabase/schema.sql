@@ -34,6 +34,8 @@ create table if not exists public.attendees (
   created_at  timestamptz not null default now()
 );
 alter table public.attendees add column if not exists is_host boolean not null default false;
+alter table public.attendees add column if not exists needs_private boolean not null default false;
+alter table public.potlucks add column if not exists tz text check (char_length(tz) <= 64);
 create index if not exists attendees_potluck_idx on public.attendees(potluck_id);
 
 create table if not exists public.dishes (
@@ -49,6 +51,15 @@ create table if not exists public.dishes (
 );
 create index if not exists dishes_potluck_idx on public.dishes(potluck_id);
 create index if not exists dishes_attendee_idx on public.dishes(attendee_id);
+
+-- Per-connection rate limiting (keys are hashed by the app; no raw IPs stored).
+create table if not exists public.rate_hits (
+  key  text not null,
+  at   timestamptz not null default now()
+);
+create index if not exists rate_hits_key_idx on public.rate_hits(key, at);
+alter table public.rate_hits enable row level security;
+revoke all on table public.rate_hits from anon, authenticated;
 
 alter table public.potlucks  enable row level security;
 alter table public.attendees enable row level security;
@@ -90,12 +101,12 @@ $$;
 create or replace function public.bp_create_potluck(p jsonb, host jsonb)
 returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 begin
-  insert into potlucks (id, title, date, time, location, description, host_name, admin_token, slots)
+  insert into potlucks (id, title, date, time, location, description, host_name, admin_token, slots, tz)
   values (p->>'id', p->>'title', p->>'date', p->>'time', p->>'location', p->>'description',
-          p->>'host_name', p->>'admin_token', bp_slots(p->'slots'));
-  insert into attendees (potluck_id, name, unit, party_size, needs, token, is_host)
-  values (p->>'id', host->>'name', host->>'unit', bp_int(host->>'party_size', 1, 20, 1),
-          bp_diet(host->'needs'), host->>'token', true);
+          p->>'host_name', p->>'admin_token', bp_slots(p->'slots'), left(p->>'tz', 64));
+  insert into attendees (potluck_id, name, unit, party_size, needs, token, is_host, needs_private)
+  values (p->>'id', host->>'name', host->>'unit', bp_int(host->>'party_size', 1, 12, 1),
+          bp_diet(host->'needs'), host->>'token', true, coalesce((host->>'needs_private')::boolean, false));
   return jsonb_build_object('ok', true);
 end $$;
 
@@ -116,12 +127,13 @@ begin
     'potluck', jsonb_build_object(
         'id', pl.id, 'title', pl.title, 'date', pl.date, 'time', pl.time,
         'location', pl.location, 'description', pl.description,
-        'host_name', pl.host_name, 'slots', bp_slots(pl.slots),
+        'host_name', pl.host_name, 'slots', bp_slots(pl.slots), 'tz', pl.tz,
         'created_at', extract(epoch from pl.created_at)),
     'is_admin', (coalesce(adm, '') <> '' and adm = pl.admin_token),
     'me', case when me.id is null then null else jsonb_build_object(
         'id', me.id, 'name', me.name, 'unit', me.unit,
-        'party_size', me.party_size, 'needs', bp_diet(me.needs)) end,
+        'party_size', me.party_size, 'needs', bp_diet(me.needs),
+        'needs_private', me.needs_private) end,
     'attendees', coalesce((
         select jsonb_agg(jsonb_build_object('id', a.id, 'name', a.name, 'unit', a.unit,
                                             'party_size', a.party_size, 'is_host', a.is_host)
@@ -129,7 +141,8 @@ begin
         from attendees a where a.potluck_id = pid), '[]'::jsonb),
     -- anonymous: sorted by needs, no names or ids
     'needs', coalesce((
-        select jsonb_agg(jsonb_build_object('party_size', a.party_size, 'needs', bp_diet(a.needs))
+        select jsonb_agg(jsonb_build_object('party_size', a.party_size, 'needs', bp_diet(a.needs),
+                                            'private', a.needs_private)
                          order by bp_diet(a.needs)::text, a.party_size)
         from attendees a where a.potluck_id = pid and bp_diet(a.needs) <> '[]'::jsonb), '[]'::jsonb),
     'dishes', coalesce((
@@ -151,9 +164,12 @@ begin
   if (select count(*) from attendees where potluck_id = pid) >= 150 then
     return jsonb_build_object('error', 'guest_limit');
   end if;
-  insert into attendees (potluck_id, name, unit, party_size, needs, token)
-  values (pid, att->>'name', att->>'unit', bp_int(att->>'party_size', 1, 20, 1),
-          bp_diet(att->'needs'), att->>'token')
+  if exists (select 1 from attendees where potluck_id = pid and lower(name) = lower(att->>'name')) then
+    return jsonb_build_object('error', 'name_taken');
+  end if;
+  insert into attendees (potluck_id, name, unit, party_size, needs, token, needs_private)
+  values (pid, att->>'name', att->>'unit', bp_int(att->>'party_size', 1, 12, 1),
+          bp_diet(att->'needs'), att->>'token', coalesce((att->>'needs_private')::boolean, false))
   returning id into new_id;
   return jsonb_build_object('id', new_id);
 end $$;
@@ -163,8 +179,13 @@ create or replace function public.bp_update_me(pid text, tok text, f jsonb)
 returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 begin
   if coalesce(tok, '') = '' then return jsonb_build_object('error', 'forbidden'); end if;
+  if exists (select 1 from attendees where potluck_id = pid and lower(name) = lower(f->>'name')
+             and token <> tok) then
+    return jsonb_build_object('error', 'name_taken');
+  end if;
   update attendees set name = f->>'name', unit = f->>'unit',
-         party_size = bp_int(f->>'party_size', 1, 20, 1), needs = bp_diet(f->'needs')
+         party_size = bp_int(f->>'party_size', 1, 12, 1), needs = bp_diet(f->'needs'),
+         needs_private = coalesce((f->>'needs_private')::boolean, false)
   where potluck_id = pid and token = tok;
   if not found then return jsonb_build_object('error', 'forbidden'); end if;
   return jsonb_build_object('ok', true);
@@ -269,6 +290,37 @@ begin
 end $$;
 
 
+-- Counts one hit for a key; false when the key already has `lim` hits in the last `secs` seconds.
+create or replace function public.bp_rate(k text, lim int, secs int)
+returns boolean language plpgsql security definer set search_path = public, pg_temp as $$
+declare n int;
+begin
+  perform pg_advisory_xact_lock(hashtext(k));
+  delete from rate_hits where key = k and at < now() - make_interval(secs => secs);
+  select count(*) into n from rate_hits where key = k;
+  if n >= lim then return false; end if;
+  insert into rate_hits (key) values (k);
+  -- keep the table small
+  if random() < 0.01 then delete from rate_hits where at < now() - interval '1 day'; end if;
+  return true;
+end $$;
+
+
+-- Host deletes the whole potluck (guests and dishes go with it).
+create or replace function public.bp_delete_potluck(pid text, adm text)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+begin
+  perform 1 from potlucks where id = pid;
+  if not found then return jsonb_build_object('error', 'not_found'); end if;
+  if coalesce(adm, '') = '' or not exists (
+       select 1 from potlucks where id = pid and admin_token = adm) then
+    return jsonb_build_object('error', 'forbidden');
+  end if;
+  delete from potlucks where id = pid;
+  return jsonb_build_object('ok', true);
+end $$;
+
+
 -- Helpers are internal only.
 revoke all on function public.bp_diet(jsonb), public.bp_int(text, int, int, int),
   public.bp_slots(jsonb) from public, anon, authenticated;
@@ -279,12 +331,14 @@ revoke all on function
   public.bp_join(text, jsonb), public.bp_update_me(text, text, jsonb),
   public.bp_leave(text, text), public.bp_remove_attendee(text, text, bigint),
   public.bp_add_dish(text, text, jsonb), public.bp_delete_dish(text, bigint, text, text),
-  public.bp_update_potluck(text, text, jsonb)
+  public.bp_update_potluck(text, text, jsonb), public.bp_rate(text, int, int),
+  public.bp_delete_potluck(text, text)
 from public, authenticated;
 grant execute on function
   public.bp_create_potluck(jsonb, jsonb), public.bp_view(text, text, text),
   public.bp_join(text, jsonb), public.bp_update_me(text, text, jsonb),
   public.bp_leave(text, text), public.bp_remove_attendee(text, text, bigint),
   public.bp_add_dish(text, text, jsonb), public.bp_delete_dish(text, bigint, text, text),
-  public.bp_update_potluck(text, text, jsonb)
+  public.bp_update_potluck(text, text, jsonb), public.bp_rate(text, int, int),
+  public.bp_delete_potluck(text, text)
 to anon, service_role;

@@ -11,9 +11,9 @@ def call(m, path, body=None, tok=None, adm=None):
     except urllib.error.HTTPError as e: return e.code, json.loads(e.read())
 ok=lambda c,msg: print(("PASS " if c else "FAIL ")+msg)
 
-s,r=call("POST","/api/potlucks",{"title":"Test","host":{"name":"Host","needs":["vegan"]},"slots":{"main":2,"side":1,"dessert":0,"drink":1,"supplies":0}})
+s,r=call("POST","/api/potlucks",{"date":"2026-12-20","location":"Test lawn","title":"Test","host":{"name":"Host","needs":["vegan"]},"slots":{"main":2,"side":1,"dessert":0,"drink":1,"supplies":0}})
 ok(s==201,"create"); pid,adm,ht=r["id"],r["admin_token"],r["attendee_token"]
-s,r=call("POST","/api/potlucks",{"title":"","host":{"name":"x"}}); ok(s==400,"create requires title: "+r["message"])
+s,r=call("POST","/api/potlucks",{"date":"2026-12-20","location":"Test lawn","title":"","host":{"name":"x"}}); ok(s==400,"create requires title: "+r["message"])
 s,r=call("GET",f"/api/potlucks/{pid}",tok=ht,adm=adm); ok(s==200 and r["is_admin"] and r["me"]["name"]=="Host","get as host")
 ok("admin_token" not in json.dumps(r["potluck"]) ,"admin token not leaked")
 ok(r["summary"]["coverage"][0]["status"]=="gap","vegan host shows gap")
@@ -49,7 +49,7 @@ for p in ["/","/p/"+pid,"/p/"+pid+"/flyer","/static/app.js","/static/../app.py",
     print("   ",st,p)
 
 # ---- hardening checks (added after the security review) ----
-s,r=call("POST","/api/potlucks",{"title":"Caps","host":{"name":"Host"},"slots":{"main":10,"side":10}})
+s,r=call("POST","/api/potlucks",{"date":"2026-12-20","location":"Test lawn","title":"Caps","host":{"name":"Host"},"slots":{"main":10,"side":10}})
 pid2,adm2,ht2=r["id"],r["admin_token"],r["attendee_token"]
 ok(all(c in "abcdefghjkmnpqrstuvwxyz23456789" for c in pid2) and len(pid2)==10,"easy-to-type potluck id: "+pid2)
 s,r=call("POST",f"/api/potlucks/{pid2}/attendees",{"name":"Ry​an‮","unit":"4A","party_size":3,"needs":["halal"]}); g=r["attendee_token"]; gid=r["attendee_id"]
@@ -79,3 +79,36 @@ req=urllib.request.Request(B+"/api/potlucks",data=b"["*20000,headers={"Content-T
 try: st=urllib.request.urlopen(req).status
 except urllib.error.HTTPError as e: st=e.code
 ok(st==400,"deeply nested JSON -> 400")
+
+
+# ---- QA round 2 ----
+def mk(**kw):
+    body={"title":"QA2","date":"2026-12-20","location":"Lawn","host":{"name":"Host"},"slots":{"main":2,"side":2,"dessert":0,"supplies":2}}; body.update(kw)
+    return call("POST","/api/potlucks",body)
+s,r=mk(date="2026-02-31"); ok(s==400,"impossible date rejected: "+r.get("message",""))
+s,r=mk(date="1999-01-01"); ok(s==400,"past date rejected")
+s,r=mk(location=""); ok(s==400,"location required on create")
+s,r=mk(tz="America/Los_Angeles"); p3,a3,h3=r["id"],r["admin_token"],r["attendee_token"]
+s,r=call("GET",f"/api/potlucks/{p3}"); ok(r["potluck"]["tz"]=="America/Los_Angeles" and r["potluck"]["is_past"] is False,"time zone stored, not past")
+s,r=call("PATCH",f"/api/potlucks/{p3}",{"location":""},adm=a3); ok(s==400,"location can't be blanked")
+s,r=call("POST",f"/api/potlucks/{p3}/attendees",{"name":"Alice","party_size":20,"needs":["gluten-free","dairy-free"]}); al=r["attendee_token"]
+s,r=call("POST",f"/api/potlucks/{p3}/attendees",{"name":"alice"}); ok(s==409 and r["error"]=="name_taken","duplicate name blocked: "+r.get("message",""))
+s,r=call("POST",f"/api/potlucks/{p3}/attendees",{"name":"Bea","needs":["halal"],"needs_private":True}); bea=r["attendee_token"]
+s,r=call("GET",f"/api/potlucks/{p3}",tok=al)
+ok(r["me"]["party_size"]==12,"group size capped at 12")
+needs=[tuple(c["needs"]) for c in r["summary"]["coverage"]]
+ok(("dairy-free","gluten-free") not in needs and ("gluten-free",) in needs and ("dairy-free",) in needs,"neighbors see single diets, not combinations")
+ok(("halal",) not in needs,"host-only needs hidden from neighbors")
+s,r=call("GET",f"/api/potlucks/{p3}",adm=a3); hneeds=[tuple(c["needs"]) for c in r["summary"]["coverage"]]
+ok(("dairy-free","gluten-free") in hneeds and ("halal",) in hneeds,"host sees combinations and host-only needs")
+for name,diet,contains in [("Bacon dip",["vegetarian"],"bacon"),("Pork buns",["halal"],""),("Wine-braised beef",["halal"],""),("Chicken curry",["vegan"],""),("Walnut salad",["nut-free"],"")]:
+    s,r=call("POST",f"/api/potlucks/{p3}/dishes",{"name":name,"category":"main","diet":diet,"contains":contains},tok=al); ok(s==400 and r["error"]=="conflict",f"conflict caught: {name} / {diet[0]}")
+s,r=call("POST",f"/api/potlucks/{p3}/dishes",{"name":"Vegan cheese board","category":"side","diet":["vegan"]},tok=al); ok(s==201,"vegan cheese allowed")
+s,r=call("POST",f"/api/potlucks/{p3}/dishes",{"name":"Cake","category":"dessert"},tok=al); ok(s==409 and "isn't collecting" in r["message"],"0-spot course wording: "+r["message"])
+call("POST",f"/api/potlucks/{p3}/dishes",{"name":"Paper plates, cups & napkins","category":"supplies"},tok=bea)
+s,r=call("POST",f"/api/potlucks/{p3}/dishes",{"name":"Napkins","category":"supplies"},tok=al); ok(s==409 and r["error"]=="similar","supplies overlap flagged")
+call("POST",f"/api/potlucks/{p3}/dishes",{"name":"Tofu bowls","category":"side","diet":["vegan"]},tok=bea)
+s,r=call("POST",f"/api/potlucks/{p3}/dishes",{"name":"Salad side","category":"side","confirm_duplicate":True},tok=al); ok(s==409 and r["error"]=="full","full course reported before duplicate prompt")
+s,r=call("DELETE",f"/api/potlucks/{p3}",adm="x"*24); ok(s==403,"only host can delete")
+s,r=call("DELETE",f"/api/potlucks/{p3}",adm=a3); ok(s==200,"host deletes potluck")
+s,r=call("GET",f"/api/potlucks/{p3}"); ok(s==404,"deleted potluck is gone")

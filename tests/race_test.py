@@ -6,7 +6,7 @@ def call(m, p, body=None, tok=None):
     try:
         with urllib.request.urlopen(r) as x: return x.status, json.loads(x.read())
     except urllib.error.HTTPError as e: return e.code, json.loads(e.read())
-s, r = call("POST", "/api/potlucks", {"title": "Race", "host": {"name": "H"}, "slots": {"dessert": 1}})
+s, r = call("POST","/api/potlucks",{"date":"2026-12-20","location":"Test lawn","title": "Race", "host": {"name": "H"}, "slots": {"dessert": 1}})
 pid = r["id"]
 toks = [call("POST", f"/api/potlucks/{pid}/attendees", {"name": f"N{i}"})[1]["attendee_token"] for i in range(12)]
 with cf.ThreadPoolExecutor(12) as ex:
