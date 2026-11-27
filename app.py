@@ -1,5 +1,5 @@
 """
-Block Potluck — a neighborhood potluck planner.
+Potluck Block — a neighborhood potluck planner.
 
 Anyone can start a potluck; neighbors join with a link (no accounts), sign up
 for dishes, and the app keeps the menu balanced:
@@ -7,11 +7,12 @@ for dishes, and the app keeps the menu balanced:
   * near-duplicate dishes ("Mac n cheese" vs "Mac & Cheese") get flagged
   * dietary needs are tracked anonymously and the app suggests what to bring
 
-Pure Python standard library + SQLite. No pip installs needed.
+Pure Python standard library. Data lives in Supabase (Postgres) when
+SUPABASE_URL / SUPABASE_KEY are set, otherwise in a local SQLite file.
 
 Run locally:   python3 app.py            (then open http://localhost:8000)
 Demo data:     python3 app.py --seed
-WSGI hosts:    import `application` from this file (PythonAnywhere, gunicorn...)
+Hosting:       Vercel picks up `application` (WSGI) from this file.
 """
 
 import difflib
@@ -20,15 +21,14 @@ import mimetypes
 import os
 import re
 import secrets
-import sqlite3
 import sys
-import time
 from socketserver import ThreadingMixIn
 from wsgiref.simple_server import WSGIServer, make_server
 
+from storage import StorageError, make_store
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
-DB_PATH = os.environ.get("POTLUCK_DB", os.path.join(BASE_DIR, "potluck.db"))
 
 CATEGORIES = ["main", "side", "dessert", "drink", "supplies"]
 CATEGORY_LABELS = {
@@ -42,61 +42,7 @@ DIETS = ["vegetarian", "vegan", "gluten-free", "dairy-free", "nut-free", "halal"
 DIET_IMPLIES = {"vegan": ["vegetarian", "dairy-free"]}
 MAX_BODY = 32 * 1024
 
-
-# --------------------------------------------------------------------------
-# Database
-# --------------------------------------------------------------------------
-
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS potlucks (
-    id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    date TEXT,
-    time TEXT,
-    location TEXT,
-    description TEXT,
-    host_name TEXT,
-    admin_token TEXT NOT NULL,
-    slots TEXT NOT NULL,
-    created_at REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS attendees (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    potluck_id TEXT NOT NULL REFERENCES potlucks(id) ON DELETE CASCADE,
-    name TEXT NOT NULL,
-    unit TEXT,
-    party_size INTEGER NOT NULL DEFAULT 1,
-    needs TEXT NOT NULL DEFAULT '[]',
-    token TEXT NOT NULL,
-    created_at REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS dishes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    potluck_id TEXT NOT NULL REFERENCES potlucks(id) ON DELETE CASCADE,
-    attendee_id INTEGER NOT NULL REFERENCES attendees(id) ON DELETE CASCADE,
-    name TEXT NOT NULL,
-    category TEXT NOT NULL,
-    diet TEXT NOT NULL DEFAULT '[]',
-    contains TEXT,
-    serves INTEGER,
-    created_at REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_att_potluck ON attendees(potluck_id);
-CREATE INDEX IF NOT EXISTS idx_dish_potluck ON dishes(potluck_id);
-"""
-
-
-def db():
-    conn = sqlite3.connect(DB_PATH, timeout=15, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
-
-
-def init_db():
-    conn = db()
-    conn.executescript(SCHEMA)
-    conn.close()
+STORE = make_store(BASE_DIR)
 
 
 # --------------------------------------------------------------------------
@@ -175,7 +121,7 @@ def fits(dish_diet, needs):
     return set(needs) <= expand_diet(dish_diet)
 
 
-def build_summary(potluck, attendees, dishes):
+def build_summary(potluck, attendees, needs_list, dishes):
     slots = potluck["slots"]
     filled = {c: 0 for c in CATEGORIES}
     for d in dishes:
@@ -192,7 +138,7 @@ def build_summary(potluck, attendees, dishes):
 
     # Group households by their exact combination of needs (anonymous).
     groups = {}
-    for a in attendees:
+    for a in needs_list:
         if a["needs"]:
             key = tuple(sorted(a["needs"]))
             g = groups.setdefault(key, {"needs": list(key), "households": 0, "people": 0})
@@ -296,230 +242,160 @@ def clean_slots(value):
     return {c: clean_int(value.get(c), c, 0, 30, 0) for c in CATEGORIES}
 
 
-def load_potluck(conn, pid):
-    row = conn.execute("SELECT * FROM potlucks WHERE id = ?", (pid,)).fetchone()
-    if not row:
-        raise HTTPError(404, "not_found", "That potluck doesn't exist (check the link).")
-    p = dict(row)
-    p["slots"] = json.loads(p["slots"])
-    return p
-
-
-def load_attendees(conn, pid):
-    rows = conn.execute("SELECT * FROM attendees WHERE potluck_id = ? ORDER BY id", (pid,)).fetchall()
-    out = []
-    for r in rows:
-        a = dict(r)
-        a["needs"] = json.loads(a["needs"])
-        out.append(a)
-    return out
-
-
-def load_dishes(conn, pid):
-    rows = conn.execute("SELECT * FROM dishes WHERE potluck_id = ? ORDER BY id", (pid,)).fetchall()
-    out = []
-    for r in rows:
-        d = dict(r)
-        d["diet"] = json.loads(d["diet"])
-        out.append(d)
-    return out
-
-
-def who(conn, pid, token):
-    """Return (attendee_or_None, is_admin) for a request token."""
-    if not token:
-        return None, False
-    p = conn.execute("SELECT admin_token FROM potlucks WHERE id = ?", (pid,)).fetchone()
-    is_admin = bool(p and secrets.compare_digest(p["admin_token"], token))
-    row = conn.execute("SELECT * FROM attendees WHERE potluck_id = ? AND token = ?",
-                       (pid, token)).fetchone()
-    att = None
-    if row:
-        att = dict(row)
-        att["needs"] = json.loads(att["needs"])
-    return att, is_admin
-
-
-def public_view(conn, pid, token=None, admin_token=None):
-    p = load_potluck(conn, pid)
-    attendees = load_attendees(conn, pid)
-    dishes = load_dishes(conn, pid)
-    me, _ = who(conn, pid, token)
-    is_admin = bool(admin_token and secrets.compare_digest(p["admin_token"], admin_token))
-    by_id = {a["id"]: a for a in attendees}
+def clean_attendee(body):
     return {
-        "potluck": {k: p[k] for k in ("id", "title", "date", "time", "location",
-                                      "description", "host_name", "slots", "created_at")},
-        "attendees": [{"id": a["id"], "name": a["name"], "unit": a["unit"],
-                       "party_size": a["party_size"]} for a in attendees],
+        "name": clean_str(body.get("name"), "Name", 40, required=True),
+        "unit": clean_str(body.get("unit"), "Unit / house", 30),
+        "party_size": clean_int(body.get("party_size"), "Household size", 1, 20, 1),
+        "needs": clean_diets(body.get("needs")),
+        "token": secrets.token_urlsafe(18),
+    }
+
+
+NOT_FOUND_MSG = "That potluck doesn't exist (check the link)."
+
+
+def check(result, forbidden_msg="You can't do that."):
+    """Turn a storage {"error": ...} result into the right HTTP error."""
+    err = (result or {}).get("error")
+    if err == "not_found":
+        raise HTTPError(404, "not_found", NOT_FOUND_MSG)
+    if err == "forbidden":
+        raise HTTPError(403, "forbidden", forbidden_msg)
+    return result
+
+
+def get_view(pid, token, admin_token):
+    v = STORE.view(pid, token, admin_token)
+    if not v:
+        raise HTTPError(404, "not_found", NOT_FOUND_MSG)
+    return v
+
+
+def public_view(v):
+    me = v["me"]
+    by_id = {a["id"]: a for a in v["attendees"]}
+    return {
+        "potluck": v["potluck"],
+        "attendees": v["attendees"],
         "dishes": [{
             "id": d["id"], "name": d["name"], "category": d["category"],
             "diet": d["diet"], "contains": d["contains"], "serves": d["serves"],
             "by": by_id[d["attendee_id"]]["name"] if d["attendee_id"] in by_id else "?",
-            "by_unit": by_id[d["attendee_id"]]["unit"] if d["attendee_id"] in by_id else "",
+            "by_unit": (by_id[d["attendee_id"]]["unit"] or "") if d["attendee_id"] in by_id else "",
             "mine": bool(me and d["attendee_id"] == me["id"]),
-        } for d in dishes],
-        "summary": build_summary(p, attendees, dishes),
-        "me": ({"id": me["id"], "name": me["name"], "unit": me["unit"],
-                "party_size": me["party_size"], "needs": me["needs"]} if me else None),
-        "is_admin": is_admin,
+        } for d in v["dishes"]],
+        "summary": build_summary(v["potluck"], v["attendees"], v["needs"], v["dishes"]),
+        "me": me,
+        "is_admin": bool(v["is_admin"]),
         "options": {"categories": CATEGORIES, "diets": DIETS},
     }
-
-
-def new_attendee(conn, pid, body):
-    name = clean_str(body.get("name"), "Name", 40, required=True)
-    unit = clean_str(body.get("unit"), "Unit / house", 30)
-    party = clean_int(body.get("party_size"), "Household size", 1, 20, 1)
-    needs = clean_diets(body.get("needs"))
-    token = secrets.token_urlsafe(18)
-    cur = conn.execute(
-        "INSERT INTO attendees (potluck_id, name, unit, party_size, needs, token, created_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (pid, name, unit, party, json.dumps(needs), token, time.time()))
-    return cur.lastrowid, token
 
 
 # --------------------------------------------------------------------------
 # API handlers
 # --------------------------------------------------------------------------
 
-def api_create_potluck(conn, body, **_):
-    title = clean_str(body.get("title"), "Potluck name", 80, required=True)
-    host = body.get("host") or {}
-    if not isinstance(host, dict):
-        host = {}
-    clean_str(host.get("name"), "Your name", 40, required=True)
-    pid = secrets.token_urlsafe(6).replace("-", "x").replace("_", "y")
-    admin = secrets.token_urlsafe(18)
-    slots = clean_slots(body.get("slots"))
-    if sum(slots.values()) == 0:
+def api_create_potluck(body, **_):
+    host = body.get("host") if isinstance(body.get("host"), dict) else {}
+    p = {
+        "id": secrets.token_urlsafe(6).replace("-", "x").replace("_", "y"),
+        "title": clean_str(body.get("title"), "Potluck name", 80, required=True),
+        "date": clean_str(body.get("date"), "Date", 10),
+        "time": clean_str(body.get("time"), "Time", 5),
+        "location": clean_str(body.get("location"), "Location", 120),
+        "description": clean_str(body.get("description"), "Description", 500),
+        "admin_token": secrets.token_urlsafe(18),
+        "slots": clean_slots(body.get("slots")),
+    }
+    h = clean_attendee({**host, "name": host.get("name")})
+    p["host_name"] = h["name"]
+    if sum(p["slots"].values()) == 0:
         raise HTTPError(400, "bad_request", "Add at least one dish spot.")
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        conn.execute(
-            "INSERT INTO potlucks (id, title, date, time, location, description, host_name,"
-            " admin_token, slots, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (pid, title,
-             clean_str(body.get("date"), "Date", 10),
-             clean_str(body.get("time"), "Time", 5),
-             clean_str(body.get("location"), "Location", 120),
-             clean_str(body.get("description"), "Description", 500),
-             clean_str(host.get("name"), "Your name", 40),
-             admin, json.dumps(slots), time.time()))
-        _, token = new_attendee(conn, pid, host)
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
-    return 201, {"id": pid, "admin_token": admin, "attendee_token": token}
+    STORE.create_potluck(p, h)
+    return 201, {"id": p["id"], "admin_token": p["admin_token"], "attendee_token": h["token"]}
 
 
-def api_get_potluck(conn, pid, token, admin_token, **_):
-    return 200, public_view(conn, pid, token, admin_token)
+def api_get_potluck(pid, token, admin_token, **_):
+    return 200, public_view(get_view(pid, token, admin_token))
 
 
-def api_update_potluck(conn, pid, body, admin_token, **_):
-    p = load_potluck(conn, pid)
-    if not (admin_token and secrets.compare_digest(p["admin_token"], admin_token)):
-        raise HTTPError(403, "forbidden", "Only the host can change this.")
+def api_update_potluck(pid, body, admin_token, **_):
     fields = {}
     for key, label, n in (("title", "Potluck name", 80), ("date", "Date", 10), ("time", "Time", 5),
                           ("location", "Location", 120), ("description", "Description", 500)):
         if key in body:
             fields[key] = clean_str(body[key], label, n, required=(key == "title"))
     if "slots" in body:
-        fields["slots"] = json.dumps(clean_slots(body["slots"]))
-    if fields:
-        sets = ", ".join(f"{k} = ?" for k in fields)
-        conn.execute(f"UPDATE potlucks SET {sets} WHERE id = ?", (*fields.values(), pid))
-    return 200, public_view(conn, pid, None, admin_token)
+        fields["slots"] = clean_slots(body["slots"])
+    check(STORE.update_potluck(pid, admin_token, fields), "Only the host can change this.")
+    return 200, public_view(get_view(pid, None, admin_token))
 
 
-def api_join(conn, pid, body, **_):
-    load_potluck(conn, pid)
-    aid, token = new_attendee(conn, pid, body)
-    return 201, {"attendee_id": aid, "attendee_token": token}
+def api_join(pid, body, **_):
+    att = clean_attendee(body)
+    res = check(STORE.join(pid, att))
+    return 201, {"attendee_id": res["id"], "attendee_token": att["token"]}
 
 
-def api_update_me(conn, pid, body, token, **_):
-    me, _ = who(conn, pid, token)
+def api_update_me(pid, body, token, **_):
+    me = get_view(pid, token, None)["me"]
     if not me:
         raise HTTPError(403, "forbidden", "Join the potluck first.")
-    name = clean_str(body.get("name", me["name"]), "Name", 40, required=True)
-    unit = clean_str(body.get("unit", me["unit"]), "Unit / house", 30)
-    party = clean_int(body.get("party_size", me["party_size"]), "Household size", 1, 20, 1)
-    needs = clean_diets(body.get("needs", me["needs"]))
-    conn.execute("UPDATE attendees SET name=?, unit=?, party_size=?, needs=? WHERE id=?",
-                 (name, unit, party, json.dumps(needs), me["id"]))
+    fields = {
+        "name": clean_str(body.get("name", me["name"]), "Name", 40, required=True),
+        "unit": clean_str(body.get("unit", me["unit"]), "Unit / house", 30),
+        "party_size": clean_int(body.get("party_size", me["party_size"]), "Household size", 1, 20, 1),
+        "needs": clean_diets(body.get("needs", me["needs"])),
+    }
+    check(STORE.update_me(pid, token, fields), "Join the potluck first.")
     return 200, {"ok": True}
 
 
-def api_leave(conn, pid, token, **_):
-    me, _ = who(conn, pid, token)
-    if not me:
-        raise HTTPError(403, "forbidden", "You're not on this potluck.")
-    conn.execute("DELETE FROM attendees WHERE id = ?", (me["id"],))
+def api_leave(pid, token, **_):
+    check(STORE.leave(pid, token), "You're not on this potluck.")
     return 200, {"ok": True}
 
 
-def api_similar(conn, pid, query, **_):
-    load_potluck(conn, pid)
+def api_similar(pid, query, **_):
     name = (query.get("name") or "").strip()[:80]
+    v = get_view(pid, None, None)
     if len(name) < 3:
         return 200, {"matches": []}
-    return 200, {"matches": find_similar(name, load_dishes(conn, pid))}
+    return 200, {"matches": find_similar(name, v["dishes"])}
 
 
-def api_add_dish(conn, pid, body, token, **_):
-    me, _ = who(conn, pid, token)
-    if not me:
-        raise HTTPError(403, "forbidden", "Join the potluck before signing up for a dish.")
-    name = clean_str(body.get("name"), "Dish name", 80, required=True)
-    category = body.get("category")
-    if category not in CATEGORIES:
+def api_add_dish(pid, body, token, **_):
+    dish = {
+        "name": clean_str(body.get("name"), "Dish name", 80, required=True),
+        "category": body.get("category"),
+        "diet": clean_diets(body.get("diet")),
+        "contains": clean_str(body.get("contains"), "Contains", 120),
+        "serves": clean_int(body.get("serves"), "Serves", 1, 200, None),
+    }
+    if dish["category"] not in CATEGORIES:
         raise HTTPError(400, "bad_request", "Pick a course for your dish.")
-    diet = clean_diets(body.get("diet"))
-    contains = clean_str(body.get("contains"), "Contains", 120)
-    serves = clean_int(body.get("serves"), "Serves", 1, 200, None)
-
-    conn.execute("BEGIN IMMEDIATE")   # lock so two neighbors can't grab the last spot
-    try:
-        p = load_potluck(conn, pid)
-        dishes = load_dishes(conn, pid)
-        limit = p["slots"].get(category, 0)
-        taken = sum(1 for d in dishes if d["category"] == category)
-        if taken >= limit:
-            raise HTTPError(409, "full",
-                            f"All {limit} {category} spots are taken. Try another course!")
-        if not body.get("confirm_duplicate"):
-            matches = find_similar(name, dishes)
-            if matches:
-                raise HTTPError(409, "similar",
-                                f"Someone is already bringing “{matches[0]['name']}”.",
-                                matches=matches)
-        cur = conn.execute(
-            "INSERT INTO dishes (potluck_id, attendee_id, name, category, diet, contains,"
-            " serves, created_at) VALUES (?,?,?,?,?,?,?,?)",
-            (pid, me["id"], name, category, json.dumps(diet), contains, serves, time.time()))
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
-    return 201, {"id": cur.lastrowid}
+    v = get_view(pid, token, None)
+    if not v["me"]:
+        raise HTTPError(403, "forbidden", "Join the potluck before signing up for a dish.")
+    if not body.get("confirm_duplicate"):
+        matches = find_similar(dish["name"], v["dishes"])
+        if matches:
+            raise HTTPError(409, "similar",
+                            f"Someone is already bringing “{matches[0]['name']}”.", matches=matches)
+    # The slot limit is re-checked atomically inside the database.
+    res = check(STORE.add_dish(pid, token, dish), "Join the potluck before signing up for a dish.")
+    if res.get("error") == "full":
+        raise HTTPError(409, "full",
+                        f"All {res.get('limit', 0)} {dish['category']} spots are taken. Try another course!")
+    return 201, {"id": res["id"]}
 
 
-def api_delete_dish(conn, pid, dish_id, token, admin_token, **_):
-    row = conn.execute("SELECT * FROM dishes WHERE id = ? AND potluck_id = ?",
-                       (dish_id, pid)).fetchone()
-    if not row:
+def api_delete_dish(pid, dish_id, token, admin_token, **_):
+    res = STORE.delete_dish(pid, dish_id, token, admin_token)
+    if (res or {}).get("error") == "not_found":
         raise HTTPError(404, "not_found", "That dish is already gone.")
-    me, _ = who(conn, pid, token)
-    p = load_potluck(conn, pid)
-    is_admin = bool(admin_token and secrets.compare_digest(p["admin_token"], admin_token))
-    if not (is_admin or (me and me["id"] == row["attendee_id"])):
-        raise HTTPError(403, "forbidden", "You can only remove your own dish.")
-    conn.execute("DELETE FROM dishes WHERE id = ?", (dish_id,))
+    check(res, "You can only remove your own dish.")
     return 200, {"ok": True}
 
 
@@ -537,6 +413,7 @@ ROUTES = [
 ROUTES = [(m, re.compile(p), f) for m, p, f in ROUTES]
 
 
+
 # --------------------------------------------------------------------------
 # WSGI app
 # --------------------------------------------------------------------------
@@ -545,7 +422,7 @@ def json_response(start_response, status, payload):
     body = json.dumps(payload).encode()
     reason = {200: "OK", 201: "Created", 400: "Bad Request", 403: "Forbidden",
               404: "Not Found", 405: "Method Not Allowed", 409: "Conflict",
-              413: "Payload Too Large", 500: "Internal Server Error"}.get(status, "OK")
+              413: "Payload Too Large", 500: "Internal Server Error", 503: "Service Unavailable"}.get(status, "OK")
     start_response(f"{status} {reason}", [
         ("Content-Type", "application/json; charset=utf-8"),
         ("Content-Length", str(len(body))),
@@ -628,16 +505,12 @@ def application(environ, start_response):
             kwargs = dict(match.groupdict())
             if "dish_id" in kwargs:
                 kwargs["dish_id"] = int(kwargs["dish_id"])
-            conn = db()
-            try:
-                status, payload = handler(
-                    conn, body=body,
-                    query=parse_query(environ.get("QUERY_STRING", "")),
-                    token=environ.get("HTTP_X_TOKEN", ""),
-                    admin_token=environ.get("HTTP_X_ADMIN_TOKEN", ""),
-                    **kwargs)
-            finally:
-                conn.close()
+            status, payload = handler(
+                body=body,
+                query=parse_query(environ.get("QUERY_STRING", "")),
+                token=environ.get("HTTP_X_TOKEN", ""),
+                admin_token=environ.get("HTTP_X_ADMIN_TOKEN", ""),
+                **kwargs)
             return json_response(start_response, status, payload)
         if any(p.match(path) for _, p, _ in ROUTES):
             raise HTTPError(405, "method_not_allowed", "Method not allowed.")
@@ -645,13 +518,16 @@ def application(environ, start_response):
     except HTTPError as e:
         return json_response(start_response, e.status,
                              {"error": e.error, "message": e.message, **e.extra})
+    except StorageError as e:
+        print("Storage error:", e, file=sys.stderr)
+        return json_response(start_response, 503, {
+            "error": "storage_unavailable",
+            "message": "The database is taking a nap. Try again in a moment."})
     except Exception as e:  # pragma: no cover
         print("Server error:", repr(e), file=sys.stderr)
         return json_response(start_response, 500,
                              {"error": "server_error", "message": "Something went wrong."})
 
-
-init_db()
 
 
 # --------------------------------------------------------------------------
@@ -660,8 +536,7 @@ init_db()
 
 def seed_demo():
     """Create a realistic demo potluck. Returns (id, admin_token, host_attendee_token)."""
-    conn = db()
-    status, res = api_create_potluck(conn, {
+    _, res = api_create_potluck({
         "title": "Maple Court Winter Potluck",
         "date": "2026-12-13", "time": "17:30",
         "location": "Courtyard, 1200 Maple Ave",
@@ -670,7 +545,7 @@ def seed_demo():
         "slots": {"main": 4, "side": 4, "dessert": 3, "drink": 3, "supplies": 2},
     })
     pid = res["id"]
-    host_token = res["attendee_token"]
+    tokens = {"Ryan": res["attendee_token"]}
     people = [
         ("Priya", "4A", 3, ["vegetarian"]),
         ("Marcus", "1C", 2, []),
@@ -679,9 +554,8 @@ def seed_demo():
         ("Mr. Okafor", "1A", 1, ["halal"]),
         ("Hannah", "6C", 2, ["gluten-free"]),
     ]
-    tokens = {"Ryan": host_token}
     for name, unit, size, needs in people:
-        _, r = api_join(conn, pid, {"name": name, "unit": unit, "party_size": size, "needs": needs})
+        _, r = api_join(pid, {"name": name, "unit": unit, "party_size": size, "needs": needs})
         tokens[name] = r["attendee_token"]
     dishes = [
         ("Ryan", "Baked mac & cheese", "main", ["vegetarian", "nut-free"], "dairy, wheat", 12),
@@ -695,11 +569,9 @@ def seed_demo():
         ("Sam & Jo", "Paper plates, cups & napkins", "supplies", [], "", None),
     ]
     for who_, name, cat, diet, contains, serves in dishes:
-        api_add_dish(conn, pid, {"name": name, "category": cat, "diet": diet,
-                                 "contains": contains, "serves": serves,
-                                 "confirm_duplicate": True}, tokens[who_])
-    conn.close()
-    return pid, res["admin_token"], host_token
+        api_add_dish(pid, {"name": name, "category": cat, "diet": diet, "contains": contains,
+                           "serves": serves, "confirm_duplicate": True}, tokens[who_])
+    return pid, res["admin_token"], tokens["Ryan"]
 
 
 class ThreadingWSGIServer(ThreadingMixIn, WSGIServer):
@@ -709,12 +581,13 @@ class ThreadingWSGIServer(ThreadingMixIn, WSGIServer):
 def main():
     port = int(os.environ.get("PORT", "8000"))
     host = os.environ.get("HOST", "0.0.0.0")
+    print(f"Storage: {STORE.name}")
     if "--seed" in sys.argv:
         pid, admin, me = seed_demo()
         print(f"Demo potluck created:  http://localhost:{port}/p/{pid}")
         print(f"Host link (keep private): http://localhost:{port}/p/{pid}?host={admin}&me={me}")
     server = make_server(host, port, application, server_class=ThreadingWSGIServer)
-    print(f"Block Potluck running on http://localhost:{port}  (Ctrl+C to stop)")
+    print(f"Potluck Block running on http://localhost:{port}  (Ctrl+C to stop)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -723,3 +596,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# Vercel also looks for a variable named `app`.
+app = application

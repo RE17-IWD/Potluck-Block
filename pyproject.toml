@@ -1,0 +1,9 @@
+[project]
+name = "potluck-block"
+version = "1.0.0"
+description = "Neighborhood potluck planner: course slots, duplicate-dish detection, anonymous dietary coverage."
+requires-python = ">=3.10"
+dependencies = []   # standard library only
+
+[tool.vercel]
+entrypoint = "app:application"

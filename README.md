@@ -1,4 +1,4 @@
-# 🍲 Block Potluck
+# 🍲 Potluck Block
 
 **Get your street or apartment building to actually eat together.**
 
@@ -16,8 +16,9 @@ Anyone can start a potluck in a minute and share a link (or a printed flyer with
 
 | Part | What we used | Why |
 |---|---|---|
-| Backend | Python standard library (WSGI), ~700 lines in `app.py` | No `pip install` needed, so it runs anywhere Python 3.8+ runs |
-| Database | SQLite (one file, `potluck.db`) | Zero setup |
+| Hosting | **Vercel** (Python runtime) | Free, custom domain, redeploys automatically on every push to `main` |
+| Database | **Supabase** (Postgres) | Free, persistent. Locally the app falls back to a SQLite file, so no setup is needed |
+| Backend | Python standard library (WSGI) in `app.py` + `storage.py` | No `pip install` needed anywhere |
 | Frontend | Vanilla HTML/CSS/JS in `static/` | No build step, and it's fast on cheap phones |
 | QR codes | Our own encoder in `static/qr.js` | No outside services. Tested by decoding with OpenCV |
 
@@ -40,37 +41,37 @@ Run the API tests while the server is running on port 8000:
 python3 tests/api_test.py
 ```
 
-## Hosting: PythonAnywhere (recommended, free)
+## Hosting: Vercel + Supabase (live)
 
-We picked **PythonAnywhere's free Beginner plan** because it gives you a **persistent file system**, so the SQLite database survives restarts, and it runs WSGI apps like ours directly. You get a free HTTPS URL like `https://yourname.pythonanywhere.com`. HTTPS matters because the phone "Share" sheet and "Copy link" buttons only work on secure pages.
+**How it fits together:** Vercel runs `app.py` (it finds the WSGI `application` through `pyproject.toml`). When the environment variables `SUPABASE_URL` and `SUPABASE_KEY` are set, `storage.py` stores everything in Supabase. Without them it uses a local SQLite file.
 
-1. **Sign up** for a free Beginner account at <https://www.pythonanywhere.com>. Your username becomes your URL.
-2. **Get the code onto it.** Either:
-   - push this folder to GitHub, open a **Bash console** on PythonAnywhere and run
-     `git clone https://github.com/<your-team>/block-potluck.git`, **or**
-   - in the **Files** tab, upload `block-potluck.zip`, then in a Bash console run
-     `unzip block-potluck.zip`.
-3. Go to the **Web** tab → **Add a new web app** → **Manual configuration** (not Flask/Django) → pick the newest Python 3.
-4. On the Web tab, click the **WSGI configuration file** link. Delete everything in it and paste the contents of `pythonanywhere_wsgi.py`, changing `YOURUSERNAME`. Save.
-5. *(Optional, slightly faster)* Under **Static files**, add URL `/static/` → directory `/home/YOURUSERNAME/block-potluck/static`.
-6. Click the green **Reload** button. Visit `https://YOURUSERNAME.pythonanywhere.com`. Done.
+**Deploying = pushing.** Every push to `main` on GitHub redeploys the site in about a minute. There's nothing to do in the Vercel dashboard.
 
-**Updating after code changes:** run `git pull` in the console (or re-upload), then click **Reload**.
-**Demo data on the server:** in a Bash console run `cd block-potluck && python3 -c "import app; print(app.seed_demo())"`, then open `/p/<id>` with the id it prints.
-**Note:** free web apps expire after a month unless you log in and click the "extend" button on the Web tab. That's plenty for judging, but click it before the deadline anyway.
+**Database security.** `supabase/schema.sql` creates three tables (`potlucks`, `attendees`, `dishes`) with Row Level Security turned on and no policies, so they can't be read through Supabase's public API. The app only calls a small set of `bp_*` Postgres functions. Each one checks the caller's random token, never returns tokens, and never pairs dietary needs with names. `bp_add_dish` locks the potluck row so two people can't take the last spot at the same moment.
 
-### Other options
+**Changing the database:** edit `supabase/schema.sql` (it's safe to re-run) and apply it in the Supabase SQL editor.
 
-- **Render** (free web service): connect the GitHub repo, set the start command to `python3 app.py`, and leave the build command empty. It reads `$PORT` automatically. Two downsides: the free tier sleeps when nobody visits (slow first load), and its disk isn't persistent, so potlucks can be wiped on restart. That's fine for a demo but not for real use.
-- **Any VPS / Raspberry Pi:** `PORT=80 python3 app.py`, or run it behind gunicorn with `gunicorn app:application`.
-- Set `POTLUCK_DB=/path/to/file.db` to store the database somewhere else.
+**Heads-up:** Supabase pauses free projects after a week with no visitors. If the site says "The database is taking a nap", open the Supabase dashboard and click **Resume project**.
+
+### Setting it up from scratch (if you fork this)
+
+1. Create a Supabase project and run `supabase/schema.sql` in its SQL editor.
+2. Import the GitHub repo in Vercel. Add the environment variables `SUPABASE_URL` (Project Settings → API) and `SUPABASE_KEY` (the **publishable** key, `sb_publishable_…`). Deploy.
+3. *(Optional)* Add a custom domain under Vercel → Project → Domains.
+
+### Alternative: PythonAnywhere (no database setup)
+
+PythonAnywhere's free plan keeps files between restarts, so the built-in SQLite mode works there as-is. Create a **Manual configuration** web app, `git clone` this repo, paste `pythonanywhere_wsgi.py` into the WSGI config file (changing `YOURUSERNAME`), and click Reload.
 
 ## Project structure
 
 ```
 block-potluck/
-├── app.py                  # server: API, duplicate detection, dietary logic, SQLite
-├── pythonanywhere_wsgi.py  # paste into PythonAnywhere's WSGI config
+├── app.py                  # server: API, duplicate detection, dietary logic
+├── storage.py              # Supabase (production) and SQLite (local) storage
+├── supabase/schema.sql     # tables + secure bp_* functions
+├── pyproject.toml          # tells Vercel where the app is
+├── pythonanywhere_wsgi.py  # only for the PythonAnywhere alternative
 ├── static/
 │   ├── index.html          # single-page app shell
 │   ├── app.js              # all UI: home, potluck page, flyer
@@ -86,7 +87,7 @@ block-potluck/
 
 **Dietary coverage** (`build_summary`). Households are grouped by their exact combination of needs, e.g. "vegan + gluten-free". For each group we count the food dishes that meet *all* of their needs. A vegan dish automatically counts as vegetarian and dairy-free. Status is **gap** (no main they can eat), **thin** (fewer than 3 dishes), or **good**. The suggestions list fills gaps first, then the emptiest courses.
 
-**Race safety.** Adding a dish runs inside a locked SQLite transaction (`BEGIN IMMEDIATE`), so two neighbors can't both grab the last dessert spot.
+**Race safety.** Adding a dish locks the potluck row (`SELECT … FOR UPDATE` in Postgres, `BEGIN IMMEDIATE` in SQLite), so two neighbors can't both grab the last dessert spot. We tested this by firing 12 signups at 1 open spot at the same time: exactly 1 got through.
 
 **Safety & privacy.** Dietary needs are never shown next to a name. All user text is HTML-escaped in the browser, and the static file server blocks `../` path tricks. The footer reminds people that allergen labels are self-reported, so anyone with a serious allergy should check with the cook.
 
