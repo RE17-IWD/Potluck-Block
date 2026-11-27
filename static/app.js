@@ -405,6 +405,8 @@
     const words = $$("#rot > span"), rot = $("#rot");
     let wi = 0;
     rot.style.width = words[0].offsetWidth + "px";
+    // web fonts change word widths: re-measure once they've loaded
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { if (alive()) rot.style.width = words[wi].offsetWidth + "px"; });
     const rotate = () => {
       if (!alive()) return;
       const cur = words[wi], next = words[(wi + 1) % words.length];
