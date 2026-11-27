@@ -249,6 +249,7 @@
               <span id="demo-cta"></span>
             </div>
           </div>
+          <div class="demo-stack">
           <div class="sheet-demo" aria-label="Example: a potluck sign-up sheet filling itself in" role="img">
             <div class="clip" aria-hidden="true"></div>
             <h3>Maple Court Winter Potluck</h3>
@@ -261,9 +262,13 @@
                 <div class="ln empty">Open spot</div>
               </div>
               <div class="demo-alert warn" id="d-alert">No main labeled vegan yet, and someone coming needs one.</div>
-              <div class="demo-typing" id="d-type"><span id="d-text"></span><span class="caret"></span></div>
-              <div id="d-dup"></div>
             </div>
+          </div>
+          <div class="typing-card" aria-hidden="true" id="d-typing-card">
+            <div class="tc-label">A neighbor is signing up…</div>
+            <div class="demo-typing" id="d-type"><span id="d-text"></span><span class="caret"></span></div>
+            <div id="d-dup"></div>
+          </div>
           </div>
         </section>
 
@@ -398,7 +403,7 @@
         <div class="ln"><b>Chana masala</b><span class="who">Priya · vegan</span></div><div class="ln empty">Open spot</div>`;
       $("#d-count").textContent = "2 / 3";
       $("#d-alert").className = "demo-alert good"; $("#d-alert").textContent = "Everyone coming has a main they can eat.";
-      $("#d-type").remove();
+      $("#d-typing-card").remove();
       return;
     }
     // rotating word (the box resizes to the current word so there's no gap)
@@ -509,7 +514,7 @@
               <p class="note">You're the host on this device. <button class="linkbtn" data-save-host>Save your host link</button> so you can manage it from another phone too.</p>
             </section>` : ""}
             <section class="stats" id="stats" aria-label="Summary"></section>
-            <section class="card" id="board"><h2>The menu</h2><div id="board-body"></div></section>
+            <section id="board" aria-labelledby="menu-h"><h2 class="section-h" id="menu-h">The menu</h2><div id="board-body" class="menu-grid"></div></section>
           </main>
           <aside class="side stack">
             <section class="card" id="you"></section>
@@ -600,15 +605,21 @@
       const left = Math.max(s.needed - s.filled, 0);
       const over = Math.max(s.filled - s.needed, 0);
       const pct = s.needed ? Math.min(100, (s.filled / s.needed) * 100) : 100;
+      const status = left === 0 ? (list.length ? `Covered${over ? `, ${over} extra` : ""}` : "No spots")
+        : `${left} open`;
       return `
-        <div class="course-block">
-          <div class="course-head"><h3>${ico(CATS[s.category].emoji)} ${CATS[s.category].label}</h3>
-            <span class="count" aria-label="${s.filled} of ${s.needed} filled">${s.filled} / ${s.needed}</span></div>
+        <article class="course-card c-${s.category} ${left === 0 ? "is-full" : ""}">
+          <header class="cc-head">
+            <span class="cc-ico" aria-hidden="true">${CATS[s.category].emoji}</span>
+            <h3>${CATS[s.category].label}</h3>
+            <span class="cc-count" aria-label="${s.filled} of ${s.needed} filled, ${status}">${s.filled}<span>/${s.needed}</span></span>
+          </header>
           <div class="bar ${left === 0 ? "done" : ""}" aria-hidden="true"><i style="width:${pct}%"></i></div>
-          ${list.length ? `<ul class="dishlist">${list.map((d) => `<li>${dishHTML(d, is_admin)}</li>`).join("")}</ul>` : ""}
-          ${left ? `<button class="open" data-claim="${s.category}" style="margin-top:8px">+ Bring ${CATS[s.category].a} <span class="muted">(${left} open)</span></button>` : ""}
-          ${left === 0 && list.length ? `<div class="note">✓ ${CATS[s.category].label} are covered${over ? ` (${over} extra)` : ""}</div>` : ""}
-        </div>`;
+          ${list.length ? `<ul class="dishlist">${list.map((d) => `<li>${dishHTML(d, is_admin)}</li>`).join("")}</ul>`
+            : `<p class="cc-empty">Nothing yet. Be the first!</p>`}
+          ${left ? `<button class="open" data-claim="${s.category}">+ Bring ${CATS[s.category].a} <span class="muted">(${left} open)</span></button>`
+            : `<p class="cc-done">${ico("✓")} ${CATS[s.category].label} are covered${over ? ` (${over} extra)` : ""}</p>`}
+        </article>`;
     }).join("");
     $("#board-body").innerHTML = html || `<p class="muted">No dish spots yet.</p>`;
   }
@@ -616,14 +627,14 @@
   function dishHTML(d, isAdmin) {
     const tags = d.diet.filter((t) => !(t === "vegetarian" && d.diet.includes("vegan")) && !(t === "dairy-free" && d.diet.includes("vegan")))
       .map((t) => `<span class="tag">${DIET_SHORT[t]}</span>`).join("");
-    const contains = d.contains ? `<span class="tag warn">Contains: ${esc(d.contains)}</span>` : "";
+    const contains = d.contains ? `<div class="contains">${ico("⚠")} Contains ${esc(d.contains)}</div>` : "";
     const canRemove = d.mine || isAdmin;
     return `
       <div class="dish ${d.mine ? "mine" : ""}">
         <div class="body">
           <div class="name">${esc(d.name)}${d.serves ? ` <span class="muted small">· feeds ~${d.serves}</span>` : ""}</div>
           <div class="by">${d.mine ? "You" : esc(d.by)}${d.by_unit ? " · " + esc(d.by_unit) : ""}</div>
-          ${tags || contains ? `<div class="tags">${tags}${contains}</div>` : ""}
+          ${tags ? `<div class="tags">${tags}</div>` : ""}${contains}
         </div>
         ${canRemove ? `<button class="x" title="Remove dish" aria-label="Remove ${esc(d.name)}" data-remove="${d.id}">✕</button>` : ""}
       </div>`;
