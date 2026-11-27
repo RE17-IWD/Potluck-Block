@@ -1,0 +1,4 @@
+tests/
+potluck.db
+*.db-journal
+__pycache__/
