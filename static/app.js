@@ -596,7 +596,9 @@
     document.title = `${p.title} · Block Potluck`;
     const needed = stillNeeded();
     const gap = state.summary.coverage.find((c) => c.status === "gap");
-    const sug0 = state.summary.suggestions[0];
+    const mainOpen = state.summary.slots.some((s) => s.category === "main" && s.needed > s.filled);
+    const mainSuggestion = gap && mainOpen ? state.summary.suggestions.findIndex((s) =>
+      s.category === "main" && gap.needs.every((need) => s.diet.includes(need))) : -1;
     $("#event").innerHTML = `
       <h1>${esc(p.title)}</h1>
       <div class="meta">
@@ -607,10 +609,11 @@
       ${p.description ? `<p class="desc">${esc(p.description)}</p>` : ""}
       <p class="needed">${needed.length ? `Still needed: <b>${esc(needed.join(" · "))}</b>` : "Every dish spot is filled. Thanks, neighbors!"}</p>
       ${p.is_past ? `<div class="alert warn">${ico("📅")} This potluck already happened, so sign-ups are closed.</div>` : ""}
-      ${!p.is_past && gap && sug0 && sug0.diet.length ? `
+      ${!p.is_past && gap ? `
         <div class="gap-banner" role="status">
-          <span>${ico("⚠️")} ${gap.needs.length > 2 ? "No main dish yet that fits everyone's food needs." : `No main dish labeled ${esc(dietLabel(gap.needs).toLowerCase())} yet, and someone coming needs one.`} Can you bring one?</span>
-          <button class="btn small" data-suggest="0">I'll bring it</button>
+          <span>${ico("⚠️")} ${gap.needs.length > 2 ? "No main dish yet that fits everyone's food needs." : `No main dish labeled ${esc(dietLabel(gap.needs).toLowerCase())} yet, and someone coming needs one.`}
+            ${mainOpen ? "Can you bring one?" : state.is_admin ? "Open another main spot under Host tools." : "Ask the host to open another main spot."}</span>
+          ${mainSuggestion >= 0 ? `<button class="btn small" data-suggest="${mainSuggestion}">I'll bring it</button>` : ""}
         </div>` : ""}
       <div class="actions" style="margin-top:14px">
         <button class="btn small ${insider ? "primary" : ""}" data-share>Invite neighbors</button>
